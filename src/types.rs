@@ -142,6 +142,9 @@ pub struct DataType {
     /// The class's name as `to_string()` gives it.
     pub class_name: String,
     pub enum_values: Vec<(String, i64)>,
+    /// gdanalyzer only: a type the port can't determine yet. Checks that
+    /// involve it are skipped, so they report nothing rather than guess.
+    pub unknown: bool,
 }
 
 impl DataType {
@@ -161,6 +164,10 @@ impl DataType {
         self.type_source > TypeSource::Inferred
     }
 
+    pub fn unknown() -> DataType {
+        DataType { kind: TypeKind::Variant, unknown: true, ..Default::default() }
+    }
+
     pub fn variant() -> DataType {
         DataType { kind: TypeKind::Variant, type_source: TypeSource::Inferred, ..Default::default() }
     }
@@ -170,7 +177,7 @@ impl DataType {
     }
 
     pub fn native(name: &str, source: TypeSource) -> DataType {
-        DataType { kind: TypeKind::Native, native_type: name.to_string(), type_source: source, ..Default::default() }
+        DataType { kind: TypeKind::Native, builtin_type: VariantType::Object, native_type: name.to_string(), type_source: source, ..Default::default() }
     }
 
     pub fn get_container_element_type_or_variant(&self, i: usize) -> DataType {

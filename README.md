@@ -1,0 +1,70 @@
+# gdanalyzer
+
+GDScript's parser and analyzer (`modules/gdscript` in Godot), ported to Rust
+function by function and checked against Godot's own test suite.
+
+Status: **proof of concept**, to measure how fast such a port can go. Target:
+Godot **4.7.2-stable**.
+
+## Approach
+
+- **Translate, don't reinvent.** `tokenizer.rs`, `parser.rs` and
+  `analyzer.rs` follow `gdscript_tokenizer.cpp`, `gdscript_parser.cpp` and
+  `gdscript_analyzer.cpp`: same functions, same order, same messages, so a
+  new Godot version is a diff to carry over.
+- **Godot's tests are the oracle.** `conformance` runs the scripts of
+  `modules/gdscript/tests/scripts/{parser,analyzer,runtime}` and compares the
+  status line and every error and warning with Godot's `.out` files.
+- **Silence over guessing.** What the port doesn't cover yet gets an
+  *unknown* type, and every check that involves it is skipped. The number
+  that matters for a checker is the *false errors* count: scripts Godot
+  accepts and gdanalyzer rejects. It must stay at 0.
+- **Engine API from Godot itself.** `data/engine-4.7.2.json` is extracted
+  from `godot --dump-extension-api` by `scripts/slim_api.py`.
+
+## Results (Godot 4.7.2 test suite)
+
+```
+category                      exact      status only
+analyzer/errors           14/63           20/63
+analyzer/features        104/107         107/107
+analyzer/warnings         10/24           24/24
+parser/errors             72/76           72/76
+parser/features           85/85           85/85
+parser/warnings           23/27           27/27
+runtime/errors            13/20           20/20
+runtime/features          93/94           94/94
+TOTAL                    414/496         449/496
+false errors (Godot OK, gdanalyzer error): 0
+```
+
+"exact" means the same status and the same errors or warnings, line by line.
+Caveat: most `features` and `runtime` tests expect no warning at all, so an
+analyzer that reports nothing already passes them. The meaningful columns
+are `parser/errors`, `analyzer/errors`, `*/warnings` and the false errors.
+
+What's ported:
+
+- tokenizer: all of it except the confusable-identifier check (ICU);
+- parser: all of it (4 parser error tests still differ);
+- analyzer, first slice: declared and inferred types (`resolve_assignable`),
+  built-in and native type specifiers, identifiers (locals, members, native
+  base members, globals), literals, arrays, dictionaries (duplicate keys),
+  binary/unary/ternary operators with constant folding, assignments and
+  constants, type tests, unused/shadowing/confusable/narrowing/integer
+  division warnings. 18 of the analyzer's 203 `push_error` calls and 22 of
+  its 69 `push_warning` calls.
+
+Not ported yet: script classes as types, inheritance from scripts, enums,
+calls and their arguments, subscripts, casts, `await`, lambdas' captures,
+`super`, abstract classes, `@export` checks, getters/setters, return checks,
+the unsafe-* warnings.
+
+## Usage
+
+```
+cargo build --release
+./target/release/conformance <godot>/modules/gdscript/tests/scripts [-v] [filter]
+```
+
+The whole suite runs in under 0.1 s.

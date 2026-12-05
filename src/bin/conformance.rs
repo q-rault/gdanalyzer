@@ -9,7 +9,11 @@ use std::path::Path;
 
 fn expected_of(out: &str) -> String {
     let mut lines = out.lines();
-    let status = lines.next().unwrap_or("").trim().to_string();
+    let mut status = lines.next().unwrap_or("").trim().to_string();
+    // Runtime tests pass analysis: what happens when they run isn't compared.
+    if status == "GDTEST_RUNTIME_ERROR" {
+        status = "GDTEST_OK".into();
+    }
     let mut result = format!("{status}\n");
     match status.as_str() {
         "GDTEST_PARSER_ERROR" => result += &format!("{}\n", lines.next().unwrap_or("")),
@@ -35,7 +39,21 @@ fn main() {
     // (passed, total) per category, and how the outcome compares when only
     // the status line is compared.
     let mut stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    for top in ["parser", "analyzer"] {
+    // Godot registers every `class_name` of the test project as a global class.
+    let mut globals = std::collections::HashSet::new();
+    for entry in walk(root) {
+        if entry.extension().is_some_and(|e| e == "gd") {
+            for line in std::fs::read_to_string(&entry).unwrap_or_default().lines() {
+                if let Some(rest) = line.strip_prefix("class_name ") {
+                    globals.insert(rest.split_whitespace().next().unwrap_or("").to_string());
+                }
+            }
+        }
+    }
+    gdanalyzer::analyzer::set_global_classes(globals);
+    // Scripts Godot accepts but gdanalyzer rejects: what a checker must avoid.
+    let mut false_errors = Vec::new();
+    for top in ["parser", "analyzer", "runtime"] {
         for entry in walk(&root.join(top)) {
             let path = entry.to_string_lossy().to_string();
             if !path.ends_with(".gd") || path.ends_with(".notest.gd") || !path.contains(&filter) {
@@ -51,6 +69,9 @@ fn main() {
                 .unwrap_or_else(|_| "PANIC\n".into());
             let pass = actual == expected;
             let status_pass = actual.lines().next() == expected.lines().next();
+            if expected.starts_with("GDTEST_OK") && !actual.starts_with("GDTEST_OK") {
+                false_errors.push(format!("{}: {}", rel.display(), actual.lines().nth(1).unwrap_or("")));
+            }
             let s = stats.entry(category).or_default();
             s.1 += 1;
             if pass {
@@ -73,6 +94,10 @@ fn main() {
         sp += status;
     }
     println!("{:<22} {:>5}/{:<6} {:>8}/{:<6}", "TOTAL", p, t, sp, t);
+    println!("false errors (Godot OK, gdanalyzer error): {}", false_errors.len());
+    for f in &false_errors {
+        println!("  {f}");
+    }
 }
 
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {

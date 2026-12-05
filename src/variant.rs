@@ -33,3 +33,51 @@ impl Variant {
         }
     }
 }
+
+impl Variant {
+    /// `Variant::booleanize()`.
+    pub fn booleanize(&self) -> bool {
+        match self {
+            Variant::Nil => false,
+            Variant::Bool(b) => *b,
+            Variant::Int(i) => *i != 0,
+            Variant::Float(f) => *f != 0.0,
+            Variant::String(s) | Variant::StringName(s) | Variant::NodePath(s) => !s.is_empty(),
+        }
+    }
+
+    /// `Variant::stringify()` for the values a literal can hold.
+    pub fn stringify(&self) -> String {
+        match self {
+            Variant::Nil => "<null>".into(),
+            Variant::Bool(b) => b.to_string(),
+            Variant::Int(i) => i.to_string(),
+            Variant::Float(f) => float_to_string(*f),
+            Variant::String(s) | Variant::StringName(s) | Variant::NodePath(s) => s.clone(),
+        }
+    }
+
+    /// Dictionary key equality (`StringLikeVariantComparator`): String and
+    /// StringName with the same text are the same key.
+    pub fn same_key(&self, other: &Variant) -> bool {
+        match (self, other) {
+            (Variant::String(a) | Variant::StringName(a), Variant::String(b) | Variant::StringName(b)) => a == b,
+            (Variant::Float(a), Variant::Float(b)) => a.to_bits() == b.to_bits() || a == b,
+            _ => self == other,
+        }
+    }
+}
+
+/// `String::num_scientific`-like output Godot uses for floats.
+pub fn float_to_string(f: f64) -> String {
+    if f.is_infinite() {
+        return if f > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if f.is_nan() {
+        return "nan".into();
+    }
+    if f == f.trunc() && f.abs() < 1e15 {
+        return format!("{:.1}", f);
+    }
+    format!("{}", f)
+}

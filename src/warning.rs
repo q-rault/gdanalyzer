@@ -36,6 +36,8 @@ pub fn message(code: &str, s: &[String]) -> String {
         "REDUNDANT_AWAIT" => "\"await\" keyword is unnecessary because the expression isn't a coroutine nor a signal.".into(),
         "ASSERT_ALWAYS_TRUE" => "Assert statement is redundant because the expression is always true.".into(),
         "ASSERT_ALWAYS_FALSE" => "Assert statement will raise an error because the expression is always false.".into(),
+        "CONFUSABLE_LOCAL_DECLARATION" => format!("The {} \"{}\" is declared below in the parent block.", a(0), a(1)),
+        "CONFUSABLE_LOCAL_USAGE" => format!("The identifier \"{}\" will be shadowed below in the block.", a(0)),
         _ => format!("<{code}>"),
     }
 }

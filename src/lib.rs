@@ -3,6 +3,7 @@
 
 pub mod analyzer;
 pub mod ast;
+pub mod engine;
 pub mod parser;
 pub mod tokenizer;
 pub mod types;
