@@ -1,0 +1,343 @@
+//! A parsed script: the Godot-shaped tree the lowering builds from
+//! gdsyntax's, with the errors and warnings Godot's parser reports, and the
+//! annotation rules of Godot 4.7.2's `gdscript_parser.cpp` that the lowering
+//! and the analyzer share.
+
+use crate::ast::*;
+
+#[derive(Debug, Clone)]
+pub struct ParserError {
+    pub message: String,
+    pub start_line: i32,
+    pub start_column: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Warning {
+    pub code: &'static str,
+    pub symbols: Vec<String>,
+    pub start_line: i32,
+}
+
+// Annotation target kinds.
+pub const AT_SCRIPT: u32 = 1;
+pub const AT_CLASS: u32 = 2;
+pub const AT_VARIABLE: u32 = 4;
+pub const AT_CONSTANT: u32 = 8;
+pub const AT_SIGNAL: u32 = 16;
+pub const AT_FUNCTION: u32 = 32;
+pub const AT_STATEMENT: u32 = 64;
+pub const AT_STANDALONE: u32 = 128;
+pub const AT_CLASS_LEVEL: u32 = AT_CLASS | AT_VARIABLE | AT_CONSTANT | AT_SIGNAL | AT_FUNCTION;
+
+/// (name, arguments, default arguments, vararg, targets).
+const ANNOTATIONS: &[(&str, usize, usize, bool, u32)] = &[
+    ("@tool", 0, 0, false, AT_SCRIPT),
+    ("@icon", 1, 0, false, AT_SCRIPT),
+    ("@static_unload", 0, 0, false, AT_SCRIPT),
+    ("@abstract", 0, 0, false, AT_SCRIPT | AT_CLASS | AT_FUNCTION),
+    ("@onready", 0, 0, false, AT_VARIABLE),
+    ("@export", 0, 0, false, AT_VARIABLE),
+    ("@export_enum", 1, 0, true, AT_VARIABLE),
+    ("@export_file", 1, 1, true, AT_VARIABLE),
+    ("@export_file_path", 1, 1, true, AT_VARIABLE),
+    ("@export_dir", 0, 0, false, AT_VARIABLE),
+    ("@export_global_file", 1, 1, true, AT_VARIABLE),
+    ("@export_global_dir", 0, 0, false, AT_VARIABLE),
+    ("@export_multiline", 1, 1, true, AT_VARIABLE),
+    ("@export_placeholder", 1, 0, false, AT_VARIABLE),
+    ("@export_range", 4, 2, true, AT_VARIABLE),
+    ("@export_exp_easing", 1, 1, true, AT_VARIABLE),
+    ("@export_color_no_alpha", 0, 0, false, AT_VARIABLE),
+    ("@export_node_path", 1, 1, true, AT_VARIABLE),
+    ("@export_flags", 1, 0, true, AT_VARIABLE),
+    ("@export_flags_2d_render", 0, 0, false, AT_VARIABLE),
+    ("@export_flags_2d_physics", 0, 0, false, AT_VARIABLE),
+    ("@export_flags_2d_navigation", 0, 0, false, AT_VARIABLE),
+    ("@export_flags_3d_render", 0, 0, false, AT_VARIABLE),
+    ("@export_flags_3d_physics", 0, 0, false, AT_VARIABLE),
+    ("@export_flags_3d_navigation", 0, 0, false, AT_VARIABLE),
+    ("@export_flags_avoidance", 0, 0, false, AT_VARIABLE),
+    ("@export_storage", 0, 0, false, AT_VARIABLE),
+    ("@export_custom", 3, 1, false, AT_VARIABLE),
+    ("@export_tool_button", 2, 1, false, AT_VARIABLE),
+    ("@export_category", 1, 0, false, AT_STANDALONE),
+    ("@export_group", 2, 1, false, AT_STANDALONE),
+    ("@export_subgroup", 2, 1, false, AT_STANDALONE),
+    ("@warning_ignore", 1, 0, true, AT_CLASS_LEVEL | AT_STATEMENT),
+    ("@warning_ignore_start", 1, 0, true, AT_STANDALONE),
+    ("@warning_ignore_restore", 1, 0, true, AT_STANDALONE),
+    ("@rpc", 4, 4, false, AT_FUNCTION),
+];
+
+fn annotation_info(name: &str) -> Option<&'static (&'static str, usize, usize, bool, u32)> {
+    ANNOTATIONS.iter().find(|a| a.0 == name)
+}
+
+pub fn annotation_applies_to(name: &str, targets: u32) -> bool {
+    annotation_info(name).is_some_and(|a| a.4 & targets != 0)
+}
+
+pub(crate) fn capitalize(s: &str) -> String {
+    // String::capitalize for the member kinds used here ("variable", ...).
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn local_kind_name(kind: LocalKind) -> &'static str {
+    match kind {
+        LocalKind::Parameter => "parameter",
+        LocalKind::Constant => "constant",
+        LocalKind::Variable => "variable",
+        LocalKind::ForVariable => "for loop iterator",
+        LocalKind::PatternBind => "pattern bind",
+    }
+}
+
+pub fn member_type_name(kind: MemberKind) -> &'static str {
+    match kind {
+        MemberKind::Class => "class",
+        MemberKind::Constant => "constant",
+        MemberKind::Function => "function",
+        MemberKind::Signal => "signal",
+        MemberKind::Variable => "variable",
+        MemberKind::Enum => "enum",
+        MemberKind::EnumValue => "enum value",
+        MemberKind::Group => "group",
+    }
+}
+
+pub struct ParsedScript {
+    pub tree: Tree,
+    pub errors: Vec<ParserError>,
+    pub warnings: Vec<Warning>,
+    pending_warnings: Vec<Warning>,
+    pub warning_ignored_lines: std::collections::HashMap<String, std::collections::HashSet<i32>>,
+    warning_ignore_start_lines: std::collections::HashMap<String, i32>,
+    has_icon: bool,
+    is_tool: bool,
+    pub head: Option<NodeId>,
+    pub script_path: String,
+}
+
+impl ParsedScript {
+    pub fn new(script_path: &str) -> Self {
+        ParsedScript {
+            tree: Tree::default(),
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            pending_warnings: Vec::new(),
+            warning_ignored_lines: Default::default(),
+            warning_ignore_start_lines: Default::default(),
+            has_icon: false,
+            is_tool: false,
+            head: None,
+            script_path: script_path.to_string(),
+        }
+    }
+
+    pub fn head(&self) -> NodeId {
+        self.head.unwrap()
+    }
+
+    pub fn annotation_name(&self, id: NodeId) -> String {
+        match &self.tree[id].kind {
+            Kind::Annotation { name, .. } => name.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn push_error_at(&mut self, message: impl Into<String>, origin: NodeId) {
+        let n = &self.tree[origin];
+        self.errors.push(ParserError { message: message.into(), start_line: n.start_line, start_column: n.start_column });
+    }
+
+    pub fn push_warning(&mut self, source: NodeId, code: &'static str, symbols: Vec<String>) {
+        let line = self.tree[source].start_line;
+        self.pending_warnings.push(Warning { code, symbols, start_line: line });
+    }
+
+    /// `apply_pending_warnings()`: drops ignored warnings, sorts the others by line.
+    pub fn apply_pending_warnings(&mut self) {
+        for w in std::mem::take(&mut self.pending_warnings) {
+            let key = w.code.to_string();
+            if self.warning_ignored_lines.get(&key).is_some_and(|l| l.contains(&w.start_line)) {
+                continue;
+            }
+            if self.warning_ignore_start_lines.get(&key).is_some_and(|l| *l <= w.start_line) {
+                continue;
+            }
+            let at = self.warnings.iter().position(|x| x.start_line > w.start_line).unwrap_or(self.warnings.len());
+            self.warnings.insert(at, w);
+        }
+    }
+
+    fn string_arguments(&self, annotation: NodeId) -> Vec<String> {
+        match &self.tree[annotation].kind {
+            Kind::Annotation { arguments, .. } => arguments
+                .iter()
+                .filter_map(|a| match &self.tree[*a].kind {
+                    Kind::Literal { value } => value.as_str().map(|s| s.to_string()),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    pub(crate) fn warning_ignore_region(&mut self, annotation: NodeId) {
+        let is_start = self.annotation_name(annotation) == "@warning_ignore_start";
+        let line = self.tree[annotation].start_line;
+        for name in self.string_arguments(annotation) {
+            let code = name.to_uppercase();
+            if !crate::warning::is_code(&code) {
+                self.push_error_at(format!("Invalid warning name: \"{name}\"."), annotation);
+                continue;
+            }
+            if is_start {
+                if let Some(at) = self.warning_ignore_start_lines.get(&code) {
+                    let at = *at;
+                    self.push_error_at(format!("Warning \"{code}\" is already being ignored by \"@warning_ignore_start\" at line {at}."), annotation);
+                    continue;
+                }
+                self.warning_ignore_start_lines.insert(code, line);
+            } else {
+                let Some(start) = self.warning_ignore_start_lines.remove(&code) else {
+                    self.push_error_at(format!("Warning \"{code}\" is not being ignored by \"@warning_ignore_start\"."), annotation);
+                    continue;
+                };
+                let set = self.warning_ignored_lines.entry(code).or_default();
+                for l in start..=start.max(line) {
+                    set.insert(l);
+                }
+            }
+        }
+    }
+
+    /// `warning_ignore_annotation()`, applied once the target is parsed.
+    pub fn warning_ignore(&mut self, annotation: NodeId, target: NodeId) {
+        let start_line = self.tree[annotation].start_line;
+        let t = &self.tree[target];
+        let mut start = start_line;
+        let mut end_line = match &t.kind {
+            Kind::Variable { a, .. } => a.initializer.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
+            Kind::For { list, .. } => list.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
+            Kind::If { condition, .. } | Kind::While { condition, .. } => condition.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
+            Kind::Match { test, .. } => test.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
+            Kind::Class(_) => {
+                let mut e = t.start_line;
+                for a in &t.annotations {
+                    start = start.min(self.tree[*a].start_line);
+                    e = e.max(self.tree[*a].end_line);
+                }
+                e
+            }
+            Kind::Function(f) => {
+                let mut e = t.start_line;
+                for p in &f.parameters {
+                    e = e.max(self.tree[*p].end_line);
+                    if let Kind::Parameter(a) = &self.tree[*p].kind {
+                        if let Some(i) = a.initializer {
+                            e = e.max(self.tree[i].end_line);
+                        }
+                    }
+                }
+                e
+            }
+            Kind::MatchBranch { patterns, .. } => {
+                let mut e = t.start_line;
+                for p in patterns {
+                    e = e.max(self.tree[*p].end_line);
+                }
+                e
+            }
+            _ => t.end_line,
+        };
+        end_line = end_line.max(start);
+        for name in self.string_arguments(annotation) {
+            let code = name.to_uppercase();
+            if !crate::warning::is_code(&code) {
+                self.push_error_at(format!("Invalid warning name: \"{name}\"."), annotation);
+                continue;
+            }
+            let set = self.warning_ignored_lines.entry(code).or_default();
+            for l in start..=end_line {
+                set.insert(l);
+            }
+        }
+    }
+
+    pub(crate) fn apply_warning_ignores(&mut self, target: NodeId) {
+        for a in self.tree[target].annotations.clone() {
+            if self.annotation_name(a) == "@warning_ignore" {
+                self.warning_ignore(a, target);
+            }
+        }
+    }
+
+    pub(crate) fn new_assignable(identifier: NodeId) -> Assignable {
+        Assignable { identifier, initializer: None, datatype_specifier: None, infer_datatype: false, use_conversion_assign: false, usages: 0 }
+    }
+
+    /// What the parser itself checks when it applies an annotation.
+    pub fn apply_annotation(&mut self, annotation: NodeId, target: Option<NodeId>) {
+        let name = self.annotation_name(annotation);
+        match name.as_str() {
+            "@tool" => {
+                if self.is_tool {
+                    self.push_error_at("\"@tool\" annotation can only be used once.", annotation);
+                }
+                self.is_tool = true;
+                let head = self.head();
+                self.tree.class_mut(head).is_tool = true;
+            }
+            "@icon" => {
+                if self.has_icon {
+                    self.push_error_at("\"@icon\" annotation can only be used once.", annotation);
+                } else if self.string_arguments(annotation).first().is_some_and(|p| p.is_empty()) {
+                    let arg = match &self.tree[annotation].kind {
+                        Kind::Annotation { arguments, .. } => arguments[0],
+                        _ => annotation,
+                    };
+                    self.push_error_at("\"@icon\" annotation argument must contain the path to the icon.", arg);
+                } else {
+                    self.has_icon = true;
+                }
+            }
+            "@static_unload" => {
+                let head = self.head();
+                if self.tree.class(head).annotated_static_unload {
+                    self.push_error_at("\"@static_unload\" annotation can only be used once per script.", annotation);
+                }
+                self.tree.class_mut(head).annotated_static_unload = true;
+            }
+            "@abstract" => {
+                if let Some(target) = target {
+                    match &mut self.tree[target].kind {
+                        Kind::Class(c) => {
+                            if c.is_abstract {
+                                self.push_error_at("\"@abstract\" annotation can only be used once per class.", annotation);
+                            } else {
+                                c.is_abstract = true;
+                            }
+                        }
+                        Kind::Function(f) => {
+                            if f.is_static {
+                                self.push_error_at("\"@abstract\" annotation cannot be applied to static functions.", annotation);
+                            } else if f.is_abstract {
+                                self.push_error_at("\"@abstract\" annotation can only be used once per function.", annotation);
+                            } else {
+                                f.is_abstract = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

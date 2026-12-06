@@ -1,0 +1,120 @@
+//! Godot's GDScript tests (modules/gdscript/tests/scripts) as the oracle:
+//! runs each script through `check_like_godot_tests` and compares the status
+//! line and the errors or warnings with its `.out`, not what it prints when
+//! run.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// The part of a `.out` file that `check_like_godot_tests` reproduces.
+pub fn expected_of(out: &str) -> String {
+    let mut lines = out.lines();
+    let mut status = lines.next().unwrap_or("").trim().to_string();
+    // Runtime tests pass analysis: what happens when they run isn't compared.
+    if status == "GDTEST_RUNTIME_ERROR" {
+        status = "GDTEST_OK".into();
+    }
+    let mut result = format!("{status}\n");
+    match status.as_str() {
+        "GDTEST_PARSER_ERROR" => result += &format!("{}\n", lines.next().unwrap_or("")),
+        "GDTEST_ANALYZER_ERROR" => {
+            for l in lines.filter(|l| l.starts_with(">> ERROR")) {
+                result += &format!("{l}\n");
+            }
+        }
+        _ => {
+            for l in lines.filter(|l| l.starts_with("~~ WARNING")) {
+                result += &format!("{l}\n");
+            }
+        }
+    }
+    result
+}
+
+/// One test script's outcome.
+pub struct Case {
+    /// Path relative to the tests root.
+    pub path: PathBuf,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl Case {
+    pub fn exact(&self) -> bool {
+        self.actual == self.expected
+    }
+
+    pub fn same_status(&self) -> bool {
+        self.actual.lines().next() == self.expected.lines().next()
+    }
+
+    /// Godot accepts the script and gdanalyzer rejects it: what a checker
+    /// must avoid.
+    pub fn false_error(&self) -> bool {
+        self.expected.starts_with("GDTEST_OK") && !self.actual.starts_with("GDTEST_OK")
+    }
+
+    pub fn category(&self) -> String {
+        self.path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+    }
+}
+
+/// Run the tests under `root` whose path contains `filter`.
+pub fn run(root: &Path, filter: &str) -> Vec<Case> {
+    // Godot registers every `class_name` of the test project as a global class.
+    let mut globals = std::collections::HashSet::new();
+    for entry in walk(root) {
+        if entry.extension().is_some_and(|e| e == "gd") {
+            for line in std::fs::read_to_string(&entry).unwrap_or_default().lines() {
+                if let Some(rest) = line.strip_prefix("class_name ") {
+                    globals.insert(rest.split_whitespace().next().unwrap_or("").to_string());
+                }
+            }
+        }
+    }
+    crate::analyzer::set_global_classes(globals);
+    let mut cases = Vec::new();
+    for top in ["parser", "analyzer", "runtime"] {
+        for entry in walk(&root.join(top)) {
+            let path = entry.to_string_lossy().to_string();
+            if !path.ends_with(".gd") || path.ends_with(".notest.gd") || !path.contains(filter) {
+                continue;
+            }
+            let out_path = path.trim_end_matches(".gd").to_string() + ".out";
+            let Ok(out) = std::fs::read_to_string(&out_path) else { continue };
+            let source = std::fs::read_to_string(&path).unwrap();
+            let actual = std::panic::catch_unwind(|| crate::check_like_godot_tests(&source, "res://test.gd"))
+                .unwrap_or_else(|_| "PANIC\n".into());
+            cases.push(Case { path: entry.strip_prefix(root).unwrap().to_path_buf(), expected: expected_of(&out), actual });
+        }
+    }
+    cases
+}
+
+/// (exact, total, same status) per category.
+pub fn stats(cases: &[Case]) -> BTreeMap<String, (usize, usize, usize)> {
+    let mut stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    for c in cases {
+        let s = stats.entry(c.category()).or_default();
+        s.0 += c.exact() as usize;
+        s.1 += 1;
+        s.2 += c.same_status() as usize;
+    }
+    stats
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

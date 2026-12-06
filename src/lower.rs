@@ -3,7 +3,7 @@
 //!
 //! gdsyntax ports Godot's tokenizer and parser for syntax only. What Godot's
 //! parser does beyond syntax is done here, in the order Godot does it, so
-//! that the tree, the errors and the warnings are the ones `Parser::parse`
+//! that the tree, the errors and the warnings are the ones Godot's parser
 //! produces:
 //!
 //! - scopes: the locals of each block, identifiers resolved to them, usages;
@@ -18,9 +18,9 @@
 //! script that doesn't parse either.
 
 use crate::ast::*;
-use crate::parser::{
-    annotation_applies_to, capitalize, local_kind_name, member_type_name, Parser, ParserError, AT_CLASS, AT_SCRIPT,
-    AT_STANDALONE,
+use crate::script::{
+    annotation_applies_to, capitalize, local_kind_name, member_type_name, ParsedScript, ParserError, AT_CLASS,
+    AT_SCRIPT, AT_STANDALONE,
 };
 use crate::variant::Variant;
 use gdsyntax::SyntaxKind::{self, *};
@@ -29,11 +29,11 @@ use gdsyntax::{SyntaxNode, SyntaxToken, SyntaxTree};
 /// (start_line, start_column, end_line, end_column), as Godot's tokens.
 type Ext = (i32, i32, i32, i32);
 
-/// Parse `source` with gdsyntax and lower it. The result is what
-/// `Parser::new(source, script_path).parse()` leaves: tree, errors, warnings.
-pub fn parse(source: &str, script_path: &str) -> Parser {
+/// Parse `source` with gdsyntax and lower it: the tree, errors and warnings
+/// Godot's parser leaves.
+pub fn parse(source: &str, script_path: &str) -> ParsedScript {
     let syntax = gdsyntax::parse(source);
-    let mut p = Parser::new("", script_path);
+    let mut p = ParsedScript::new(script_path);
     let errors = syntax.errors();
     if !errors.is_empty() {
         for e in errors {
@@ -41,14 +41,22 @@ pub fn parse(source: &str, script_path: &str) -> Parser {
         }
         return p;
     }
-    let mut l = Lowerer { p: &mut p, syntax: &syntax, current_class: None, current_function: None, current_suite: None, current_lambda: None };
+    let eof = (source.len(), source.bytes().filter(|&b| b == b'\n').count() as i32 + 2);
+    let mut l = Lowerer { p: &mut p, syntax: &syntax, eof, pending_annotations: vec![], current_class: None, current_function: None, current_suite: None, current_lambda: None };
     l.program();
     p
 }
 
 struct Lowerer<'a> {
-    p: &'a mut Parser,
+    p: &'a mut ParsedScript,
     syntax: &'a SyntaxTree,
+    /// The source length, and the line of Godot's end-of-file token: its
+    /// tokenizer adds a newline when it reaches the end, so that line is
+    /// one past the last one, two if the file ends with a newline.
+    eof: (usize, i32),
+    /// Godot's annotation stack: a statement annotation that ends its block
+    /// goes to the next statement or member, even outside that block.
+    pending_annotations: Vec<NodeId>,
     current_class: Option<NodeId>,
     current_function: Option<NodeId>,
     current_suite: Option<NodeId>,
@@ -217,6 +225,16 @@ impl Lowerer<'_> {
             // the last character.
             let c = s.column as i32 - if t.text().is_empty() { 1 } else { 0 };
             return (s.line as i32, c, s.line as i32, c + 1);
+        }
+        let (len, eof_line) = self.eof;
+        if usize::from(r.start()) == len {
+            // Dedents and the end of the file, after Godot's added newline.
+            return (eof_line, 1, eof_line, 1);
+        }
+        if usize::from(r.end()) == len {
+            // A token on the last character: the newline Godot adds while
+            // reading it moves its end to the start of the next line.
+            return (s.line as i32, s.column as i32, eof_line, 1);
         }
         let e = self.syntax.position(r.end().into());
         (s.line as i32, s.column as i32, e.line as i32, e.column as i32)
@@ -485,15 +503,34 @@ impl Lowerer<'_> {
         }
     }
 
-    fn class_body(&mut self, members: &[SyntaxNode], mut pending: Vec<NodeId>) {
+    fn class_body(&mut self, members: &[SyntaxNode], pending: Vec<NodeId>) {
+        self.pending_annotations.extend(pending);
         for member in members {
             match member.kind() {
-                VAR => self.class_member(member, "variable", std::mem::take(&mut pending)),
-                CONST => self.class_member(member, "constant", std::mem::take(&mut pending)),
-                SIGNAL => self.class_member(member, "signal", std::mem::take(&mut pending)),
-                FUNC => self.class_member(member, "function", std::mem::take(&mut pending)),
-                CLASS => self.class_member(member, "class", std::mem::take(&mut pending)),
-                ENUM => self.class_member(member, "enum", std::mem::take(&mut pending)),
+                VAR => {
+                    let annotations = std::mem::take(&mut self.pending_annotations);
+                    self.class_member(member, "variable", annotations)
+                }
+                CONST => {
+                    let annotations = std::mem::take(&mut self.pending_annotations);
+                    self.class_member(member, "constant", annotations)
+                }
+                SIGNAL => {
+                    let annotations = std::mem::take(&mut self.pending_annotations);
+                    self.class_member(member, "signal", annotations)
+                }
+                FUNC => {
+                    let annotations = std::mem::take(&mut self.pending_annotations);
+                    self.class_member(member, "function", annotations)
+                }
+                CLASS => {
+                    let annotations = std::mem::take(&mut self.pending_annotations);
+                    self.class_member(member, "class", annotations)
+                }
+                ENUM => {
+                    let annotations = std::mem::take(&mut self.pending_annotations);
+                    self.class_member(member, "enum", annotations)
+                }
                 EXTENDS => self.extends(member),
                 ANNOTATION_NODE => {
                     let annotation = self.annotation(member);
@@ -503,7 +540,7 @@ impl Lowerer<'_> {
                     } else if name == "@warning_ignore_start" || name == "@warning_ignore_restore" {
                         self.p.warning_ignore_region(annotation);
                     } else {
-                        pending.push(annotation);
+                        self.pending_annotations.push(annotation);
                     }
                 }
                 _ => {}
@@ -592,7 +629,7 @@ impl Lowerer<'_> {
         let start = self.ext(&child_token(node, VAR_KW).unwrap());
         let ident = name_after(node, Some(VAR_KW)).unwrap();
         let identifier = self.identifier(&ident);
-        let mut a = Parser::new_assignable(identifier);
+        let mut a = ParsedScript::new_assignable(identifier);
         a.infer_datatype = infers_type(node);
         let variable = self.add(Kind::Variable {
             a,
@@ -684,7 +721,7 @@ impl Lowerer<'_> {
                 ok = false;
                 let param = accessor.descendants().find(|n| n.kind() == PARAM);
                 if let Some(pt) = param.as_ref().and_then(|p| child_token(p, IDENTIFIER)) {
-                    let parameter = self.add(Kind::Parameter(Parser::new_assignable(NodeId(0))));
+                    let parameter = self.add(Kind::Parameter(ParsedScript::new_assignable(NodeId(0))));
                     let id = self.identifier(&pt);
                     let e = self.ext(&pt);
                     self.set_ext(parameter, e, e);
@@ -730,7 +767,7 @@ impl Lowerer<'_> {
     fn constant(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.ext(&child_token(node, CONST_KW).unwrap());
         let identifier = self.identifier(&name_after(node, Some(CONST_KW)).unwrap());
-        let mut a = Parser::new_assignable(identifier);
+        let mut a = ParsedScript::new_assignable(identifier);
         a.infer_datatype = infers_type(node);
         let constant = self.add(Kind::Constant(a));
         let ty = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
@@ -748,7 +785,7 @@ impl Lowerer<'_> {
         let ident = node.children_with_tokens().filter_map(|e| e.into_token()).find(|t| is_code(t) && t.kind() != PERIOD_PERIOD_PERIOD).unwrap();
         let start = self.ext(&ident);
         let identifier = self.identifier(&ident);
-        let mut a = Parser::new_assignable(identifier);
+        let mut a = ParsedScript::new_assignable(identifier);
         a.infer_datatype = infers_type(node);
         let parameter = self.add(Kind::Parameter(a));
         let ty = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
@@ -877,8 +914,8 @@ impl Lowerer<'_> {
                         (l, c, l, c + 1)
                     }
                     Some(t) => self.ext(&t),
-                    // At the end of the file: the newline Godot adds.
-                    None => node.last_token().map(|t| self.ext(&t)).unwrap_or_default(),
+                    // At the end of the file: Godot's end-of-file token.
+                    None => (self.eof.1, 1, self.eof.1, 1),
                 };
                 self.set_ext(body, e, e);
                 self.p.tree.function_mut(function).body = Some(body);
@@ -1014,10 +1051,12 @@ impl Lowerer<'_> {
             let name = self.annotation_name(annotation);
             if name == "@warning_ignore_start" || name == "@warning_ignore_restore" {
                 self.p.warning_ignore_region(annotation);
+            } else if !annotation_applies_to(&name, AT_STANDALONE) {
+                self.pending_annotations.push(annotation);
             }
             return None;
         }
-        let mut annotations = vec![];
+        let mut annotations = std::mem::take(&mut self.pending_annotations);
         for a in node.children().filter(|n| n.kind() == ANNOTATION_NODE) {
             annotations.push(self.annotation(&a));
         }

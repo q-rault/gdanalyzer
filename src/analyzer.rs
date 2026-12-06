@@ -15,7 +15,7 @@
 
 use crate::ast::*;
 use crate::engine::{engine, Engine};
-use crate::parser::Parser;
+use crate::script::ParsedScript;
 use crate::types::{DataType, TypeKind, TypeSource, VariantType};
 use crate::variant::Variant;
 use std::collections::{HashMap, HashSet};
@@ -63,7 +63,7 @@ enum Base {
 }
 
 pub struct Analyzer<'a> {
-    pub p: &'a mut Parser,
+    pub p: &'a mut ParsedScript,
     e: &'static Engine,
     current_class: Option<NodeId>,
     current_function: Option<NodeId>,
@@ -312,7 +312,7 @@ fn evaluate(e: &Engine, op: &str, a: &Variant, b: Option<&Variant>) -> Eval {
 }
 
 impl<'a> Analyzer<'a> {
-    pub fn new(p: &'a mut Parser) -> Self {
+    pub fn new(p: &'a mut ParsedScript) -> Self {
         Analyzer {
             p,
             e: engine(),

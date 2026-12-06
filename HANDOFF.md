@@ -74,15 +74,16 @@ crash); script classes can come from `gdsyntax::project` instead of the
 global `OnceLock` (`set_global_classes`), which allows several projects and
 incremental work.
 
-Consequence: **stop working on gdanalyzer's own parser.** The 4
-`parser/errors` tests that still differ are not worth fixing there.
+Consequence: parsing changes go in gdsyntax, scope and warning emulation in
+`lower.rs`. gdanalyzer's own tokenizer and parser were removed on
+2026-12-06 (branch `lowering-switch`).
 
-## The prototype (`src/lower.rs`)
+## The lowering (`src/lower.rs`)
 
-`lower::parse(source, path) -> Parser` runs `gdsyntax::parse`. On syntax
-errors it returns gdsyntax's errors and lowers nothing (Godot doesn't analyze
-a script that doesn't parse). Otherwise it builds the same `Tree` as
-`Parser::parse`, and does what gdsyntax leaves out:
+`lower::parse(source, path) -> ParsedScript` runs `gdsyntax::parse`. On
+syntax errors it returns gdsyntax's errors and lowers nothing (Godot doesn't
+analyze a script that doesn't parse). Otherwise it builds the `Tree` Godot's
+parser builds, and does what gdsyntax leaves out:
 
 - per-suite locals and identifier resolution at parse time, `add_usage`;
 - duplicate-name errors (members, locals);
@@ -95,7 +96,18 @@ a script that doesn't parse). Otherwise it builds the same `Tree` as
   at the token before it; a suite starts at its first statement token; an
   `elif` is an If inside an else Suite; DEDENT doesn't move extents; a
   NEWLINE token is one column wide, and the empty one at EOF sits on col−1;
-  inline setters/getters become `@var_setter` / `@var_getter` functions.
+  inline setters/getters become `@var_setter` / `@var_getter` functions;
+- the end of the file: Godot's tokenizer adds a newline when it reaches the
+  end, so a token on the last character ends at column 1 of the next line,
+  and the end-of-file token (and its dedents) sits at column 1, one line
+  past the last (two if the file ends with a newline);
+- Godot's annotation stack: a statement annotation that ends its block
+  (`@warning_ignore(...)` then a dedent) goes to the next statement or
+  member, even outside that block.
+
+`src/script.rs` holds what the lowering produces and the analyzer mutates
+(`ParsedScript`: tree, errors, warnings, ignored lines) and the annotation
+rules of `gdscript_parser.cpp` both use.
 
 Pitfalls met:
 
@@ -107,48 +119,51 @@ Pitfalls met:
 - Preload's path and assert's arguments sit under ARG_LIST.
 - `var match` and similar: names can be MATCH_KW, WHEN_KW or CONST_* tokens.
 
-Migration oracle: `src/dump.rs` (canonical form of a tree, independent of
-allocation order) and `src/bin/lowering.rs` (compares parser vs lowering per
-script). Results on the 543 scripts of `../gdsyntax/tests/godot/4.7`: 470
-identical trees, extents and warnings, 73 identical first errors, 0
-differences, 0 panics; `conformance --lower` gives the same 414/496 exact,
-449/496 status, 0 false errors; 10,820 fuzzed scripts, 0 panics.
+Validation before the old parser was removed (`src/dump.rs` and
+`src/bin/lowering.rs`, in git history at 3f3a67e, compared both trees per
+script): Godot's 543 test scripts, about 1,000 scripts of real projects
+(`../lol-clone` with gdUnit4 and GUT, gdtest, gdsuite, gdtidy, newgame) and
+6,000 mutated scripts gave identical trees, extents, warnings and first
+errors, 0 panics, except 3 mutants: a scope error (a duplicate name, a
+`@warning_ignore_restore` without start) before a syntax error. Godot
+reports the scope error first; the lowering only sees gdsyntax's syntax
+error. Both say the script fails.
 
 ```bash
 cargo build --release
-./target/release/lowering ../gdsyntax/tests/godot/4.7
-./target/release/conformance ../gdsyntax/tests/godot/4.7 --lower
+./target/release/conformance ../gdsyntax/tests/godot/4.7   # 414/496 exact, 0 false errors
+cargo test                                                  # the same, as a floor
 ```
 
 Known limits: an error-free tree only, so a scope error placed before a
-syntax error is not reported first (no test has that case). Not optimized:
-the full check is about 47 ms over the 543 scripts vs 26 ms with the parser
-(gdsyntax 11 ms, lowering about 29 ms); it walks rowan nodes repeatedly. In
-gdsuite the gdsyntax tree would be shared, so only the lowering is extra.
+syntax error is not reported first. Not optimized: the full check is about
+47 ms over the 543 scripts (gdsyntax 11 ms, lowering about 29 ms); it walks
+rowan nodes repeatedly. In gdsuite the gdsyntax tree would be shared, so
+only the lowering is extra.
 
-Other changes on the branch: `gdsyntax` as a path dependency, `pub(crate)`
-on five parser helpers, `check_like_godot_tests_lowered` in `lib.rs`, a
-`--lower` flag on `conformance`, a README section.
-
-## gdsyntax raw strings (fixed 2026-12-06, not released)
+## gdsyntax fixes (not released)
 
 `gdsyntax::literal::string_value` dropped the backslash before a quote or a
 backslash in raw strings. Godot keeps raw strings verbatim: `r"\""` is `\"`
 (`tests/godot/4.7/parser/features/r_strings.out`). Fixed in
-`../gdsyntax/src/literal.rs`, with a test that checks every raw string of
-`r_strings.gd` against `r_strings.out`; uncommitted on gdsyntax's `main`.
-The workaround in `lower.rs` was removed. gdtidy (`fmt.rs`) and gdhealth
-(`extract.rs`) use gdsyntax 0.1.6 from crates.io, so they get the fix with
-the next gdsyntax release.
+`../gdsyntax/src/literal.rs` (539b471, pushed).
+
+Indentation errors on one line (mixed tabs and spaces, the other indent
+character, an unindent between levels) came out in the wrong order. Godot's
+tokenizer pushes them on a stack and its parser pops them, so the last one
+pushed is reported first: "Unindent doesn't match..." before "Mixed use...".
+Fixed in `../gdsyntax/src/lexer/mod.rs` (branch `indent-error-order`).
+
+gdtidy (`fmt.rs`) and gdhealth (`extract.rs`) use gdsyntax 0.1.6 from
+crates.io, so they get these fixes with the next gdsyntax release.
 
 ## Next steps
 
-1. Run `lowering` on real projects too (gdsyntax's `GDSYNTAX_CORPUS`).
-2. When everything matches, switch `check_like_godot_tests` to the lowering
-   and delete `parser.rs` and `tokenizer.rs`.
-3. Keep a `SyntaxNodePtr` or `TextRange` in each `Node` for exact spans.
-4. Optimize the lowering (one walk per node, no repeated token searches).
-5. Resume porting the analyzer: script classes as types and script
+1. Keep a `SyntaxNodePtr` or `TextRange` in each `Node` for exact spans.
+2. Optimize the lowering (one walk per node, no repeated token searches).
+3. Resume porting the analyzer: script classes as types and script
    inheritance first (from `gdsyntax::project`), then calls, enums,
    subscripts, casts.
-6. Later: lower `Error` nodes to *unknown* types to analyze code being typed.
+4. Later: lower `Error` nodes to *unknown* types to analyze code being typed
+   (this also lifts the scope-error-before-syntax-error limit).
+5. Release gdsyntax with the raw-string and indentation-error fixes.

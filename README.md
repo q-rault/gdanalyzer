@@ -1,17 +1,20 @@
 # gdanalyzer
 
-GDScript's parser and analyzer (`modules/gdscript` in Godot), ported to Rust
-function by function and checked against Godot's own test suite.
+GDScript's analyzer (`modules/gdscript` in Godot), ported to Rust function
+by function and checked against Godot's own test suite. Scripts are parsed
+by [gdsyntax](../gdsyntax), then lowered into the tree Godot's analyzer
+works on.
 
 Status: **proof of concept**, to measure how fast such a port can go. Target:
 Godot **4.7.2-stable**.
 
 ## Approach
 
-- **Translate, don't reinvent.** `tokenizer.rs`, `parser.rs` and
-  `analyzer.rs` follow `gdscript_tokenizer.cpp`, `gdscript_parser.cpp` and
+- **Translate, don't reinvent.** `analyzer.rs` follows
   `gdscript_analyzer.cpp`: same functions, same order, same messages, so a
-  new Godot version is a diff to carry over.
+  new Godot version is a diff to carry over. Syntax is gdsyntax's port of
+  `gdscript_tokenizer.cpp` and `gdscript_parser.cpp`; what Godot's parser
+  does beyond syntax is in `lower.rs`.
 - **Godot's tests are the oracle.** `conformance` runs the scripts of
   `modules/gdscript/tests/scripts/{parser,analyzer,runtime}` and compares the
   status line and every error and warning with Godot's `.out` files.
@@ -45,8 +48,8 @@ are `parser/errors`, `analyzer/errors`, `*/warnings` and the false errors.
 
 What's ported:
 
-- tokenizer: all of it except the confusable-identifier check (ICU);
-- parser: all of it (4 parser error tests still differ);
+- parsing (gdsyntax plus `lower.rs`): all of it (4 parser error tests
+  still differ);
 - analyzer, first slice: declared and inferred types (`resolve_assignable`),
   built-in and native type specifiers, identifiers (locals, members, native
   base members, globals), literals, arrays, dictionaries (duplicate keys),
@@ -60,29 +63,27 @@ calls and their arguments, subscripts, casts, `await`, lambdas' captures,
 `super`, abstract classes, `@export` checks, getters/setters, return checks,
 the unsafe-* warnings.
 
-## Lowering from gdsyntax (prototype)
+## Lowering from gdsyntax
 
-`lower.rs` builds the same tree from [gdsyntax](../gdsyntax)'s lossless
-tree instead of gdanalyzer's own tokenizer and parser, so that one port of
-`gdscript_parser.cpp` serves every tool. It does what gdsyntax leaves out on
-purpose: scopes and identifier resolution, names declared twice,
-`@tool`/`@icon`/`@warning_ignore*` bookkeeping, the parser's warnings, and
-Godot's node extents.
+`lower.rs` builds the analyzer's tree from gdsyntax's lossless tree, so that
+one port of `gdscript_parser.cpp` serves every tool. It does what gdsyntax
+leaves out on purpose: scopes and identifier resolution, names declared
+twice, `@tool`/`@icon`/`@warning_ignore*` bookkeeping, the parser's
+warnings, and Godot's node extents. `script.rs` holds the result: tree,
+errors, warnings, and the annotation rules the analyzer shares.
 
-```
-./target/release/lowering <godot>/modules/gdscript/tests/scripts          # tree vs gdanalyzer's parser
-./target/release/conformance <godot>/modules/gdscript/tests/scripts --lower
-```
-
-On Godot 4.7.2's 543 test scripts, the lowered tree is the parser's, node
-for node (structure, extents, errors, warnings), and `conformance --lower`
-gives the same results, test by test.
+Before gdanalyzer's own tokenizer and parser were removed, the lowered tree
+was compared with theirs node for node (structure, extents, errors,
+warnings) on Godot's 543 test scripts, about 1,000 scripts of real projects
+and 6,000 mutated ones: identical, except when a script has both a syntax
+error and an earlier scope error (see `HANDOFF.md`).
 
 ## Usage
 
 ```
 cargo build --release
 ./target/release/conformance <godot>/modules/gdscript/tests/scripts [-v] [filter]
+cargo test   # Godot's tests vendored in ../gdsyntax: 0 false errors, >= 414 exact
 ```
 
 The whole suite runs in under 0.1 s.
