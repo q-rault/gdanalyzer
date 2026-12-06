@@ -1687,10 +1687,10 @@ impl Lowerer<'_> {
             ARRAY_PATTERN => {
                 set_kind(self, PatternKind::Array);
                 for sub in node.children().filter(|n| is_pattern(n.kind())) {
-                    if let Some(s) = self.pattern(&sub, Some(root.unwrap_or(pattern))) {
-                        if let Kind::Pattern { array, .. } = &mut self.p.tree[pattern].kind {
-                            array.push(s);
-                        }
+                    if let Some(s) = self.pattern(&sub, Some(root.unwrap_or(pattern)))
+                        && let Kind::Pattern { array, .. } = &mut self.p.tree[pattern].kind
+                    {
+                        array.push(s);
                     }
                 }
             }
@@ -1892,11 +1892,10 @@ impl Lowerer<'_> {
                     source_node: Some(n),
                     ..
                 } = &self.p.tree[assignee].kind
+                    && *source != IdentifierSource::Undefined
                 {
-                    if *source != IdentifierSource::Undefined {
-                        let n = *n;
-                        self.add_usage(n, -1);
-                    }
+                    let n = *n;
+                    self.add_usage(n, -1);
                 }
                 let op = node
                     .children_with_tokens()
@@ -1963,21 +1962,19 @@ impl Lowerer<'_> {
                 for entry in entries {
                     let exprs = expressions(&entry);
                     let key = exprs.first().map(|e| self.expression(e));
-                    if lua_style {
-                        if let Some(k) = key {
-                            self.p.tree[k].is_constant = true;
-                            let v = match &self.p.tree[k].kind {
-                                Kind::Identifier { name, .. } => {
-                                    Some(Variant::StringName(name.clone()))
-                                }
-                                Kind::Literal { value } => Some(Variant::StringName(
-                                    value.as_str().unwrap_or_default().to_string(),
-                                )),
-                                _ => None,
-                            };
-                            if let Some(v) = v {
-                                self.p.tree[k].reduced_value = v;
+                    if lua_style && let Some(k) = key {
+                        self.p.tree[k].is_constant = true;
+                        let v = match &self.p.tree[k].kind {
+                            Kind::Identifier { name, .. } => {
+                                Some(Variant::StringName(name.clone()))
                             }
+                            Kind::Literal { value } => Some(Variant::StringName(
+                                value.as_str().unwrap_or_default().to_string(),
+                            )),
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            self.p.tree[k].reduced_value = v;
                         }
                     }
                     let value = exprs.get(1).map(|e| self.expression(e));

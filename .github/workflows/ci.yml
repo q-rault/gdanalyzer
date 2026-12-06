@@ -1,0 +1,81 @@
+name: ci
+
+on:
+  push:
+    branches: [main, 'release-*']
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a PR cancels the run of the previous one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Line numbers in panics without the rest of the debug info: faster builds,
+# smaller caches.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Where the conformance test finds Godot's test scripts (fetched below).
+  GDANALYZER_GODOT_TESTS: ${{ github.workspace }}/.godot-tests/gdsyntax/tests/godot/4.7
+
+jobs:
+  # fmt and clippy run once, here, for all three release OSes: clippy only
+  # type-checks, so it lints the Windows and macOS code (cfg(windows) and the
+  # like) from Linux without their linkers. The OS jobs below only test.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc, aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - name: clippy (Linux)
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: clippy (Windows)
+        run: cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+      - name: clippy (macOS)
+        run: cargo clippy --all-targets --locked --target aarch64-apple-darwin -- -D warnings
+
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      # The conformance test runs Godot's test scripts, which gdsyntax
+      # vendors: fetch them from the gdsyntax release in Cargo.lock.
+      - name: Find the gdsyntax release
+        id: gdsyntax
+        shell: bash
+        run: |
+          version=$(sed -n '/^name = "gdsyntax"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)
+          echo "gdsyntax ${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Get Godot's test scripts
+        uses: actions/checkout@v5
+        with:
+          repository: q-rault/gdsyntax
+          ref: v${{ steps.gdsyntax.outputs.version }}
+          path: .godot-tests/gdsyntax
+          sparse-checkout: tests/godot
+      # The runner's own Rust, not the latest stable: updating it costs 5-20s
+      # (mostly on Windows), and the tests do not need clippy's newest lints,
+      # which the lint job checks.
+      # Restores the closest older cache when Cargo.lock changes, and saves a
+      # fresh one from main only (PR caches are not visible to other PRs).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked
+      # In its own folder: packaging points the build tracking in target/ at the
+      # packaged sources, and the cache would then keep later builds stale.
+      - if: runner.os == 'Linux'  # the packaged contents do not depend on the OS
+        run: cargo package --locked --target-dir "${{ runner.temp }}/package"

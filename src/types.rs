@@ -227,8 +227,8 @@ impl DataType {
         self.container_element_types[i] = t;
     }
 
-    /// `DataType::to_string()` (gdscript_parser.cpp).
-    pub fn to_string(&self) -> String {
+    /// `DataType::to_string()` (gdscript_parser.cpp); `Display` uses it.
+    fn godot_name(&self) -> String {
         match self.kind {
             TypeKind::Variant => "Variant".into(),
             TypeKind::Builtin => {
@@ -238,15 +238,15 @@ impl DataType {
                 if self.builtin_type == VariantType::Array
                     && !self.container_element_types.is_empty()
                 {
-                    return format!("Array[{}]", self.container_element_types[0].to_string());
+                    return format!("Array[{}]", self.container_element_types[0]);
                 }
                 if self.builtin_type == VariantType::Dictionary
                     && !self.container_element_types.is_empty()
                 {
                     return format!(
                         "Dictionary[{}, {}]",
-                        self.get_container_element_type_or_variant(0).to_string(),
-                        self.get_container_element_type_or_variant(1).to_string()
+                        self.get_container_element_type_or_variant(0),
+                        self.get_container_element_type_or_variant(1)
                     );
                 }
                 self.builtin_type.name().into()
@@ -281,11 +281,7 @@ impl DataType {
                     .next()
                     .unwrap_or("")
                     .to_string();
-                if self.is_meta_type {
-                    format!("{}.{}", base, self.enum_type)
-                } else {
-                    format!("{}.{}", base, self.enum_type)
-                }
+                format!("{}.{}", base, self.enum_type)
             }
             TypeKind::Resolving | TypeKind::Unresolved => "<unresolved type>".into(),
         }
@@ -321,5 +317,11 @@ impl DataType {
             }
             _ => false,
         }
+    }
+}
+
+impl std::fmt::Display for DataType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.godot_name())
     }
 }

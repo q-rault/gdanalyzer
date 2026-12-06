@@ -1,0 +1,142 @@
+# Design
+
+How gdanalyzer is built, why, and how it is checked.
+
+## Two crates, one parser
+
+[gdsyntax](https://github.com/q-rault/gdsyntax) parses GDScript into a
+lossless tree: every byte of the file, comments and whitespace included,
+is in it. It is a translation of Godot's tokenizer and parser, for syntax
+only, and the base of gdtidy, gdtest and gdhealth.
+
+gdanalyzer adds what comes after syntax: scopes, types, constant values,
+and the errors and warnings of Godot's analyzer. Its `analyzer.rs` is a
+translation of `gdscript_analyzer.cpp`, function by function, so that a new
+Godot version is a diff to carry over. That file mutates Godot's parse tree
+in place (`datatype`, `reduced_value`, `usages`, block `locals`, class
+`members`), so the analyzer keeps a tree shaped like Godot's.
+
+The question was where that tree comes from. gdanalyzer first had its own
+translation of Godot's tokenizer and parser, next to gdsyntax's: two
+translations of the same files to carry over at each Godot release, and no
+link between the typed tree and the lossless one, which an editor
+integration needs (hover, rename, fixes).
+
+Options considered:
+
+- **Keep both parsers** and match their nodes by position: twice the
+  upkeep, and positions are ambiguous (several nodes share a range).
+- **Make gdsyntax build both trees**: puts scopes and warnings into a
+  syntax-only crate that four tools use.
+- **Drop gdsyntax** for gdanalyzer's parser: loses the lossless tree, byte
+  offsets and the nesting bound, and the tools depend on it.
+- **Lower gdsyntax's tree into Godot's**, inside gdanalyzer, the way
+  rust-analyzer lowers its syntax tree into its HIR. Chosen.
+
+With lowering there is one parser to follow (gdsyntax pins its Godot release
+in `godot.toml` and checks it with `just godot-sync`), each node can keep a
+pointer into the lossless tree, deep nesting cannot overflow the stack, and
+script classes can come from `gdsyntax::project`.
+
+So: changes to parsing go in gdsyntax; what Godot's parser does beyond
+syntax goes in `lower.rs`.
+
+## The lowering (`src/lower.rs`)
+
+`lower::parse(source, path)` runs `gdsyntax::parse`. A script with syntax
+errors gets gdsyntax's errors and nothing else, as Godot does not analyze a
+script that does not parse. Otherwise it builds the tree Godot's parser
+builds, and does what gdsyntax leaves out on purpose:
+
+- each block's locals, identifiers resolved to them at parse time, and
+  their usage counts;
+- names declared twice (members, locals, parameters, enum keys, pattern
+  binds);
+- `@tool`, `@icon`, `@static_unload`, `@abstract` and `@warning_ignore*`
+  bookkeeping;
+- the parser's warnings: `EMPTY_FILE`, `STANDALONE_EXPRESSION`,
+  `STANDALONE_TERNARY`, `RETURN_VALUE_DISCARDED`, `UNREACHABLE_CODE`,
+  `UNREACHABLE_PATTERN`;
+- Godot's node extents, which the lines of warnings depend on.
+
+`src/script.rs` holds the result (`ParsedScript`: tree, errors, warnings,
+ignored lines) and the annotation rules the lowering and the analyzer share.
+
+### Godot's extents
+
+Godot's nodes do not span what the syntax tree's nodes span:
+
+- binary, ternary, assignment, cast, subscript, attribute, call and
+  type-test nodes start at their left operand;
+- declarations end before their newline;
+- a type starts at the token before it; a block starts at its first
+  statement;
+- an `elif` is an `if` inside the `else` block;
+- dedents do not move extents; a newline token is one column wide;
+- inline setters and getters become `@var_setter` and `@var_getter`
+  functions;
+- at the end of the file, Godot's tokenizer adds a newline: a token on the
+  last character ends at column 1 of the next line, and the end-of-file
+  token and its dedents sit at column 1, one line past the last (two if the
+  file ends with a newline);
+- an annotation that ends a block (`@warning_ignore(...)` then a dedent)
+  goes to the next statement or member, even outside that block, as Godot
+  keeps annotations on a stack.
+
+### Pitfalls
+
+- Godot treats `PI`, `TAU`, `INF` and `NAN` as identifiers, not literals.
+- rowan's `first_token`, `last_token`, `next_token` and `prev_token` stop at
+  empty nodes (an empty block, a parameter ending in one): the lowering uses
+  `token_at_offset`, with a fallback that walks the subtree.
+- `preload`'s path and `assert`'s arguments sit under an argument list.
+- A name can be a keyword token: `var match`, `when`, the built-in
+  constants.
+
+## How it is checked
+
+**Godot's own tests are the oracle.** `conformance` runs the scripts of
+Godot's `modules/gdscript/tests/scripts/{parser,analyzer,runtime}` (vendored
+by gdsyntax in `tests/godot/4.7`) and compares the status line and every
+error and warning with Godot's `.out` files. `cargo test` runs it as a
+floor: no script Godot accepts may be rejected, and the exact matches may
+not go down.
+
+**Silence over guessing.** What is not ported yet gets an *unknown* type,
+and every check involving it is skipped. The number that matters for a
+checker is the false errors: scripts Godot accepts and gdanalyzer rejects.
+It stays at 0.
+
+**The switch to gdsyntax was checked against the old parser.** Before
+gdanalyzer's own tokenizer and parser were removed, both trees were compared
+node by node (structure, extents, errors, warnings) on Godot's 543 test
+scripts, about 1,000 scripts of real projects (the gdUnit4 and GUT addons
+among them) and 6,000 randomly edited ones: identical, with no panic, except
+3 edited scripts with a scope error (a name declared twice) before a syntax
+error. Godot reports the scope error; gdanalyzer, which lowers only
+error-free trees, reports gdsyntax's syntax error. Both reject the script.
+The comparison tool (`src/bin/lowering.rs`) is in the git history, at
+3f3a67e.
+
+## Limits
+
+- Only error-free scripts are lowered, so code being typed is not analyzed,
+  and a scope error placed before a syntax error is not reported first.
+- Script classes are known by name only (`analyzer::set_global_classes`),
+  not as types; inheritance from scripts is not followed.
+- The lowering is not optimized: over Godot's 543 test scripts, the whole
+  check takes about 47 ms, of which gdsyntax 11 ms and the lowering about
+  29 ms, as it walks rowan nodes repeatedly.
+
+## Following Godot
+
+gdanalyzer targets Godot 4.7.2. A new Godot release means:
+
+1. gdsyntax follows it (`just godot-sync update` there) and is released.
+2. Here, the diff of `gdscript_analyzer.cpp` is carried over to
+   `analyzer.rs`, and that of `gdscript_parser.cpp` beyond syntax to
+   `lower.rs`.
+3. `data/engine-<version>.json` is extracted from the new engine:
+   `godot --headless --dump-extension-api`, then
+   `python3 scripts/slim_api.py extension_api.json data/engine-<version>.json`.
+4. `conformance` on the new test scripts shows what changed.

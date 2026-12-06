@@ -1,1 +1,9 @@
-/target
+target/
+
+# Godot's test scripts, fetched from gdsyntax by CI
+/.godot-tests/
+
+# Local agent notes
+/.ai/
+
+**/.DS_STORE

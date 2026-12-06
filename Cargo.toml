@@ -2,7 +2,25 @@
 name = "gdanalyzer"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/q-rault/gdanalyzer"
+authors = ["Quentin Rault"]
+description = "GDScript's type analyzer, translated from Godot's: types, constant values, errors and warnings, outside the engine"
+readme = "README.md"
+keywords = ["godot", "gdscript", "static-analysis", "type-checker"]
+categories = ["development-tools", "compilers"]
+include = [
+    "/src/**",
+    "/data/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/LICENSE.md",
+]
 
 [dependencies]
-gdsyntax = { path = "../gdsyntax" }
+gdsyntax = "0.1.7"
 serde_json = "1"

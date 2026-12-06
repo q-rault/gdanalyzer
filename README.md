@@ -1,33 +1,82 @@
 # gdanalyzer
 
-GDScript's analyzer (`modules/gdscript` in Godot), ported to Rust function
-by function and checked against Godot's own test suite. Scripts are parsed
-by [gdsyntax](../gdsyntax), then lowered into the tree Godot's analyzer
-works on.
+GDScript's type analyzer, translated from Godot's own and checked against
+Godot's test suite. It gives every expression of a script a type, and a
+value when it is a constant, and reports Godot's errors and warnings with
+Godot's messages, without running the engine.
 
-Status: **proof of concept**, to measure how fast such a port can go. Target:
-Godot **4.7.2-stable**.
-
-## Approach
-
-- **Translate, don't reinvent.** `analyzer.rs` follows
-  `gdscript_analyzer.cpp`: same functions, same order, same messages, so a
-  new Godot version is a diff to carry over. Syntax is gdsyntax's port of
-  `gdscript_tokenizer.cpp` and `gdscript_parser.cpp`; what Godot's parser
-  does beyond syntax is in `lower.rs`.
-- **Godot's tests are the oracle.** `conformance` runs the scripts of
-  `modules/gdscript/tests/scripts/{parser,analyzer,runtime}` and compares the
-  status line and every error and warning with Godot's `.out` files.
-- **Silence over guessing.** What the port doesn't cover yet gets an
-  *unknown* type, and every check that involves it is skipped. The number
-  that matters for a checker is the *false errors* count: scripts Godot
-  accepts and gdanalyzer rejects. It must stay at 0.
-- **Engine API from Godot itself.** `data/engine-4.7.2.json` is extracted
-  from `godot --dump-extension-api` by `scripts/slim_api.py`.
-
-## Results (Godot 4.7.2 test suite)
-
+```rust
+let source = "extends Node\n\nfunc _ready() -> void:\n\tvar speed: int = \"fast\"\n";
+let report = gdanalyzer::check_like_godot_tests(source, "res://player.gd");
+assert_eq!(
+    report,
+    "GDTEST_ANALYZER_ERROR\n\
+     >> ERROR at line 4: Cannot assign a value of type \"String\" as \"int\".\n\
+     >> ERROR at line 4: Cannot assign a value of type String to variable \"speed\" with specified type int.\n"
+);
 ```
+
+Status: **early**. It follows Godot **4.7.2-stable**. Parsing is complete;
+the analyzer covers a first slice of Godot's (see
+[the roadmap](docs/roadmap.md)). What it does not cover yet gets an
+*unknown* type and is not checked, so gdanalyzer reports less than Godot but
+never an error Godot would not report.
+
+## How it works
+
+- **Parsing** is [gdsyntax](https://github.com/q-rault/gdsyntax)'s, the
+  lossless parser of the [gdsuite](https://github.com/q-rault/gdsuite)
+  tools. `lower` turns its tree into the tree Godot's analyzer works on, and
+  does what Godot's parser does beyond syntax: scopes, names declared twice,
+  the parser's warnings, Godot's line and column extents.
+- **The analyzer** (`analyzer`) is a translation of `gdscript_analyzer.cpp`,
+  function by function, in the same order and with the same messages, so a
+  new Godot version is a diff to carry over.
+- **The engine API** (`engine`) comes from Godot itself:
+  `data/engine-4.7.2.json` is extracted from
+  `godot --dump-extension-api` by `scripts/slim_api.py`.
+
+[docs/design.md](docs/design.md) explains why it is built this way, and how
+the lowering matches Godot.
+
+## Using it
+
+```toml
+[dependencies]
+gdanalyzer = "0.1"
+```
+
+`check_like_godot_tests(source, path)` returns what Godot's test runner
+prints: `GDTEST_OK` and the warnings, or `GDTEST_PARSER_ERROR` /
+`GDTEST_ANALYZER_ERROR` and the errors. To work with the tree itself:
+
+```rust
+use gdanalyzer::{analyzer::Analyzer, lower, warning};
+
+let source = "extends Node\n\nfunc _ready() -> void:\n\tvar half: int = 5 / 2\n\tprint(half)\n";
+let mut script = lower::parse(source, "res://player.gd");
+if script.errors.is_empty() {
+    Analyzer::new(&mut script).analyze();
+}
+script.apply_pending_warnings();
+for w in &script.warnings {
+    // line 4: Integer division. Decimal part will be discarded.
+    println!("line {}: {}", w.start_line, warning::message(w.code, &w.symbols));
+}
+```
+
+Every node of `script.tree` then has its type (`datatype`) and, for
+constant expressions, its value (`reduced_value`). Scripts that other
+scripts name by `class_name` are known by name only for now
+(`analyzer::set_global_classes`).
+
+## How it is tested
+
+Godot's own GDScript tests are the reference: `conformance` runs the
+scripts of `modules/gdscript/tests/scripts` and compares the status and
+every error and warning with Godot's expected output.
+
+```text
 category                      exact      status only
 analyzer/errors           14/63           20/63
 analyzer/features        104/107         107/107
@@ -41,49 +90,28 @@ TOTAL                    414/496         449/496
 false errors (Godot OK, gdanalyzer error): 0
 ```
 
-"exact" means the same status and the same errors or warnings, line by line.
-Caveat: most `features` and `runtime` tests expect no warning at all, so an
-analyzer that reports nothing already passes them. The meaningful columns
-are `parser/errors`, `analyzer/errors`, `*/warnings` and the false errors.
+"exact" means the same status and the same errors or warnings, line by
+line. Most `features` and `runtime` tests expect no warning, so an analyzer
+that reports nothing passes them: the columns that matter are the `errors`
+and `warnings` ones, and the false errors, which must stay at 0.
 
-What's ported:
+`cargo test` runs the same suite as a floor (no false error, no panic, at
+least 414 exact). It reads the test scripts gdsyntax vendors: clone
+[gdsyntax](https://github.com/q-rault/gdsyntax) next to this repository, or
+set `GDANALYZER_GODOT_TESTS` to its `tests/godot/4.7` folder.
 
-- parsing (gdsyntax plus `lower.rs`): all of it (4 parser error tests
-  still differ);
-- analyzer, first slice: declared and inferred types (`resolve_assignable`),
-  built-in and native type specifiers, identifiers (locals, members, native
-  base members, globals), literals, arrays, dictionaries (duplicate keys),
-  binary/unary/ternary operators with constant folding, assignments and
-  constants, type tests, unused/shadowing/confusable/narrowing/integer
-  division warnings. 18 of the analyzer's 203 `push_error` calls and 22 of
-  its 69 `push_warning` calls.
-
-Not ported yet: script classes as types, inheritance from scripts, enums,
-calls and their arguments, subscripts, casts, `await`, lambdas' captures,
-`super`, abstract classes, `@export` checks, getters/setters, return checks,
-the unsafe-* warnings.
-
-## Lowering from gdsyntax
-
-`lower.rs` builds the analyzer's tree from gdsyntax's lossless tree, so that
-one port of `gdscript_parser.cpp` serves every tool. It does what gdsyntax
-leaves out on purpose: scopes and identifier resolution, names declared
-twice, `@tool`/`@icon`/`@warning_ignore*` bookkeeping, the parser's
-warnings, and Godot's node extents. `script.rs` holds the result: tree,
-errors, warnings, and the annotation rules the analyzer shares.
-
-Before gdanalyzer's own tokenizer and parser were removed, the lowered tree
-was compared with theirs node for node (structure, extents, errors,
-warnings) on Godot's 543 test scripts, about 1,000 scripts of real projects
-and 6,000 mutated ones: identical, except when a script has both a syntax
-error and an earlier scope error (see `HANDOFF.md`).
-
-## Usage
-
-```
-cargo build --release
-./target/release/conformance <godot>/modules/gdscript/tests/scripts [-v] [filter]
-cargo test   # Godot's tests vendored in ../gdsyntax: 0 false errors, >= 414 exact
+```bash
+cargo test
+just conformance            # the table above
+just conformance -v errors  # with the differences, for tests whose path contains "errors"
+just check                  # fmt, clippy and the tests, as CI runs them
 ```
 
-The whole suite runs in under 0.1 s.
+## License
+
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
+at your option. The analyzer is translated from Godot's, and the engine data
+is extracted from Godot; both are MIT-licensed
+([Godot's license](data/LICENSE-GODOT.txt)).
+
+Releases: see [PUBLISHING.md](PUBLISHING.md).

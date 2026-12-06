@@ -2,7 +2,9 @@
 //! what gdanalyzer reports with the expected output: the status line and the
 //! errors or warnings, not what the scripts print when run.
 //!
-//!   cargo run --release --bin conformance -- <godot>/modules/gdscript/tests/scripts [-v] [filter]
+//! ```text
+//! cargo run --release --bin conformance -- <godot>/modules/gdscript/tests/scripts [-v] [filter]
+//! ```
 
 use gdanalyzer::conformance;
 use std::path::Path;

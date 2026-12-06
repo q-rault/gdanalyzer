@@ -269,10 +269,10 @@ impl ParsedScript {
                 let mut e = t.start_line;
                 for p in &f.parameters {
                     e = e.max(self.tree[*p].end_line);
-                    if let Kind::Parameter(a) = &self.tree[*p].kind {
-                        if let Some(i) = a.initializer {
-                            e = e.max(self.tree[i].end_line);
-                        }
+                    if let Kind::Parameter(a) = &self.tree[*p].kind
+                        && let Some(i) = a.initializer
+                    {
+                        e = e.max(self.tree[i].end_line);
                     }
                 }
                 e

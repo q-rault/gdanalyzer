@@ -1,19 +1,38 @@
-//! Godot's own tests, vendored by gdsyntax, as a regression floor: no script
-//! Godot accepts may be rejected, and the exact matches may not go down.
+//! Godot's own tests, as a regression floor: no script Godot accepts may be
+//! rejected, and the exact matches may not go down.
+//!
+//! The test scripts are the ones gdsyntax vendors in `tests/godot/4.7`.
+//! `GDANALYZER_GODOT_TESTS` points at that folder; without it, a gdsyntax
+//! checkout next to this repository is used. CI sets it, and there the test
+//! fails if the folder is missing; elsewhere it is skipped.
 
 use gdanalyzer::conformance;
-use std::path::Path;
+use std::path::PathBuf;
 
-const TESTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../gdsyntax/tests/godot/4.7");
+fn tests_root() -> Option<PathBuf> {
+    let root = match std::env::var_os("GDANALYZER_GODOT_TESTS") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gdsyntax/tests/godot/4.7"),
+    };
+    if root.is_dir() {
+        return Some(root);
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "Godot's test scripts are missing: {}",
+        root.display()
+    );
+    eprintln!(
+        "skipped: no Godot test scripts at {}; set GDANALYZER_GODOT_TESTS to gdsyntax's tests/godot/4.7",
+        root.display()
+    );
+    None
+}
 
 #[test]
 fn godot_tests() {
-    let root = Path::new(TESTS);
-    assert!(
-        root.is_dir(),
-        "{TESTS} is missing: gdsyntax must sit next to gdanalyzer"
-    );
-    let cases = conformance::run(root, "");
+    let Some(root) = tests_root() else { return };
+    let cases = conformance::run(&root, "");
     let false_errors: Vec<_> = cases
         .iter()
         .filter(|c| c.false_error())

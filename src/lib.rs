@@ -1,6 +1,47 @@
-//! GDScript's analyzer, ported from Godot to Rust and checked against
-//! Godot's own test suite. Scripts are parsed by gdsyntax, then lowered into
-//! the tree Godot's analyzer works on (`lower`).
+//! GDScript's type analyzer, translated from Godot's (`modules/gdscript`,
+//! Godot 4.7.2) and checked against Godot's own test suite.
+//!
+//! A script is parsed by [gdsyntax](https://crates.io/crates/gdsyntax), then
+//! lowered ([`lower`]) into the tree Godot's analyzer works on. The
+//! [`analyzer`] then gives every expression a type and a constant value when
+//! it has one, and reports Godot's errors and warnings, with Godot's
+//! messages. The engine's classes, methods and constants come from Godot's
+//! extension API ([`engine`]).
+//!
+//! What the analyzer does not cover yet gets an *unknown* type and is not
+//! checked: gdanalyzer reports less than Godot, never an error Godot does
+//! not report.
+//!
+//! The quickest way in is [`check_like_godot_tests`], which prints what
+//! Godot's test runner prints for a script:
+//!
+//! ```
+//! let source = "extends Node\n\nfunc _ready() -> void:\n\tvar speed: int = \"fast\"\n";
+//! let report = gdanalyzer::check_like_godot_tests(source, "res://player.gd");
+//! assert!(report.starts_with("GDTEST_ANALYZER_ERROR"));
+//! assert!(report.contains("line 4: Cannot assign a value of type \"String\" as \"int\"."));
+//! ```
+//!
+//! The same steps by hand, to reach the tree and its types:
+//!
+//! ```
+//! use gdanalyzer::{analyzer::Analyzer, lower, warning};
+//!
+//! let source = "extends Node\n\nfunc _ready() -> void:\n\tvar half: int = 5 / 2\n\tprint(half)\n";
+//! let mut script = lower::parse(source, "res://player.gd");
+//! assert!(script.errors.is_empty(), "syntax or scope errors");
+//! Analyzer::new(&mut script).analyze();
+//! script.apply_pending_warnings();
+//! for w in &script.warnings {
+//!     println!("line {}: {}", w.start_line, warning::message(w.code, &w.symbols));
+//! }
+//! assert_eq!(script.warnings[0].code, "INTEGER_DIVISION");
+//! ```
+
+// The README's examples run as doctests.
+#[doc = include_str!("../README.md")]
+#[cfg(doctest)]
+pub struct ReadmeDoctests;
 
 pub mod analyzer;
 pub mod ast;
