@@ -1640,10 +1640,12 @@ impl<'a> Analyzer<'a> {
                 return DataType::unknown();
             }
             for (i, c) in containers.iter().enumerate() {
-                let t = self.resolve_datatype(*c);
+                let mut t = self.resolve_datatype(*c);
                 if t.unknown {
                     return DataType::unknown();
                 }
+                // Enum element types are values, not constants.
+                t.is_constant = false;
                 result.set_container_element_type(i, t);
             }
             if !matches!(
@@ -4570,7 +4572,173 @@ impl<'a> Analyzer<'a> {
             }
         } else if let Some(i) = index {
             self.reduce_expression(i, false);
+            if let Some(b) = base {
+                result = self.reduce_index(expr, b, i);
+            }
         }
         self.set_dt(expr, result);
+    }
+
+    /// `reduce_subscript` with an index: the index type and the result type.
+    fn reduce_index(&mut self, expr: NodeId, base: NodeId, index: NodeId) -> DataType {
+        use VariantType::*;
+        let mut bt = self.dt(base);
+        let it = self.dt(index);
+        if bt.unknown || !Self::checkable(&bt) || bt.is_meta_type {
+            return DataType::unknown();
+        }
+        if self.node(base).is_constant && self.node(index).is_constant {
+            // Our constants are scalars and strings.
+            let bv = self.node(base).reduced_value.clone();
+            let iv = self.node(index).reduced_value.clone();
+            return match (&bv, &iv) {
+                (Variant::String(s), Variant::Int(i)) => {
+                    let chars: Vec<char> = s.chars().collect();
+                    let len = chars.len() as i64;
+                    let at = if *i < 0 { i + len } else { *i };
+                    if (0..len).contains(&at) {
+                        let v = Variant::String(chars[at as usize].to_string());
+                        self.p.tree[expr].is_constant = true;
+                        self.p.tree[expr].reduced_value = v.clone();
+                        type_from_variant(&v)
+                    } else {
+                        self.push_error(
+                            format!(
+                                "Cannot get index \"{}\" from \"{}\".",
+                                iv.stringify(),
+                                bv.stringify()
+                            ),
+                            index,
+                        );
+                        DataType {
+                            kind: TypeKind::Variant,
+                            ..Default::default()
+                        }
+                    }
+                }
+                (Variant::Nil | Variant::Bool(_) | Variant::Int(_) | Variant::Float(_), _) => {
+                    self.push_error(
+                        format!(
+                            "Cannot get index \"{}\" from \"{}\".",
+                            iv.stringify(),
+                            bv.stringify()
+                        ),
+                        index,
+                    );
+                    DataType {
+                        kind: TypeKind::Variant,
+                        ..Default::default()
+                    }
+                }
+                _ => DataType::unknown(),
+            };
+        }
+        if bt.is_variant() {
+            return DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            };
+        }
+        let index_known = !it.unknown && Self::checkable(&it) && !it.is_variant();
+        if bt.kind == TypeKind::Builtin && index_known {
+            let ib = it.builtin_type;
+            let mut error = it.kind != TypeKind::Builtin && bt.builtin_type != Dictionary;
+            if !error {
+                error = match bt.builtin_type {
+                    PackedByteArray | PackedFloat32Array | PackedFloat64Array
+                    | PackedInt32Array | PackedInt64Array | PackedStringArray
+                    | PackedVector2Array | PackedVector3Array | PackedColorArray
+                    | PackedVector4Array | Array | String => ib != Int && ib != Float,
+                    Rect2 | Rect2i | Plane | Quaternion | Aabb | Object => {
+                        ib != String && ib != StringName
+                    }
+                    Basis | Vector2 | Vector2i | Vector3 | Vector3i | Vector4 | Vector4i
+                    | Transform2D | Transform3D | Projection => {
+                        ib != Int && ib != Float && ib != String && ib != StringName
+                    }
+                    Color => ib != Int && ib != String && ib != StringName,
+                    Dictionary if bt.has_container_element_type(0) => {
+                        let key = &bt.container_element_types[0];
+                        if key.unknown
+                            || key.kind != TypeKind::Builtin
+                            || it.kind != TypeKind::Builtin
+                        {
+                            // Object keys: `can_reference`, not ported.
+                            false
+                        } else {
+                            let kb = key.builtin_type;
+                            match ib {
+                                Nil => kb != Object,
+                                Object => false,
+                                String | StringName => kb != StringName && kb != String,
+                                Int => kb != Int && kb != Float,
+                                _ => kb != ib,
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+            }
+            if error {
+                self.push_error(
+                    format!("Invalid index type \"{it}\" for a base of type \"{bt}\"."),
+                    index,
+                );
+            }
+        } else if bt.kind != TypeKind::Builtin
+            && index_known
+            && it.builtin_type != String
+            && it.builtin_type != StringName
+        {
+            self.push_error(
+                format!(
+                    "Only \"String\" or \"StringName\" can be used as index for type \"{bt}\", but received \"{it}\"."
+                ),
+                index,
+            );
+        }
+        let source = if bt.is_hard_type() {
+            TypeSource::AnnotatedInferred
+        } else {
+            TypeSource::Inferred
+        };
+        let variant = DataType {
+            kind: TypeKind::Variant,
+            ..Default::default()
+        };
+        if bt.kind != TypeKind::Builtin {
+            bt.builtin_type = Object;
+        }
+        let element = match bt.builtin_type {
+            Rid | Bool | Callable | Float | Int | Nil | NodePath | Signal | StringName => {
+                self.push_error(
+                    format!("Cannot use subscript operator on a base of type \"{bt}\"."),
+                    base,
+                );
+                return variant;
+            }
+            PackedByteArray | PackedInt32Array | PackedInt64Array | Vector2i | Vector3i
+            | Vector4i => Int,
+            PackedFloat32Array | PackedFloat64Array | Vector2 | Vector3 | Vector4 | Quaternion => {
+                Float
+            }
+            PackedStringArray | String => String,
+            PackedVector2Array | Transform2D | Rect2 => Vector2,
+            Rect2i => Vector2i,
+            PackedVector3Array | Aabb | Basis => Vector3,
+            PackedColorArray => Color,
+            PackedVector4Array => Vector4,
+            Array | Dictionary => {
+                let i = if bt.builtin_type == Array { 0 } else { 1 };
+                if bt.has_container_element_type(i) {
+                    let mut t = bt.container_element_types[i].clone();
+                    t.type_source = bt.type_source;
+                    return t;
+                }
+                return variant;
+            }
+            _ => return variant,
+        };
+        DataType::builtin(element, source)
     }
 }

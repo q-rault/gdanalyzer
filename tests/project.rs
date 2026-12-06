@@ -371,3 +371,31 @@ fn casts() {
     assert!(out.contains("UNSAFE_CAST"), "{out}");
     assert!(out.contains("INT_AS_ENUM_WITHOUT_MATCH"), "{out}");
 }
+
+#[test]
+fn subscripts() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc f(a: Array[int], n: int, v: Vector2, node: Node) -> void:\n\tprint(a[true], n[0], node[0])\n\tvar x: String = a[0]\n\tvar y: float = v[0]\n\tprint(x, y)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Invalid index type \"bool\" for a base of type \"Array[int]\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot use subscript operator on a base of type \"int\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Only \"String\" or \"StringName\" can be used as index for type \"Node\", but received \"int\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "Cannot assign a value of type int to variable \"x\" with specified type String."
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("line 6"), "{out}");
+}
