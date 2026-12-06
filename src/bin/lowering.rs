@@ -15,7 +15,8 @@
 //! the order nodes are allocated in.
 //!
 //! `time` lowers the scripts under the folder repeatedly and reports the
-//! time spent in gdsyntax and in the lowering, per pass.
+//! time spent in gdsyntax, in the lowering and in the whole check
+//! (`check_like_godot_tests`), per pass.
 
 use gdanalyzer::ast::*;
 use gdanalyzer::lower;
@@ -537,7 +538,7 @@ fn main() {
                 .iter()
                 .map(|f| String::from_utf8_lossy(&std::fs::read(f).unwrap()).into_owned())
                 .collect();
-            let (mut syntax, mut total) = (f64::MAX, f64::MAX);
+            let (mut syntax, mut total, mut check) = (f64::MAX, f64::MAX, f64::MAX);
             for _ in 0..iterations {
                 let t = Instant::now();
                 for s in &sources {
@@ -549,13 +550,19 @@ fn main() {
                     std::hint::black_box(lower::parse(s, "res://test.gd"));
                 }
                 total = total.min(t.elapsed().as_secs_f64());
+                let t = Instant::now();
+                for s in &sources {
+                    std::hint::black_box(gdanalyzer::check_like_godot_tests(s, "res://test.gd"));
+                }
+                check = check.min(t.elapsed().as_secs_f64());
             }
             println!(
-                "{} scripts, best of {iterations}: gdsyntax {:.1} ms, gdsyntax + lowering {:.1} ms, lowering {:.1} ms",
+                "{} scripts, best of {iterations}: gdsyntax {:.1} ms, gdsyntax + lowering {:.1} ms, lowering {:.1} ms; whole check (with the analyzer) {:.1} ms",
                 sources.len(),
                 syntax * 1e3,
                 total * 1e3,
-                (total - syntax) * 1e3
+                (total - syntax) * 1e3,
+                check * 1e3
             );
         }
         _ => eprintln!(

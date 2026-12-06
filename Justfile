@@ -12,3 +12,9 @@ check:
 # `just conformance -v <filter>` to see the differences.
 conformance *args:
     cargo run --release --quiet --bin conformance -- ../gdsyntax/tests/godot/4.7 {{args}}
+
+# A dump of everything the lowering builds for the scripts under some
+# folders (default: Godot's tests), to compare before and after a change:
+# `just lowering-dump before.txt`, change, `just lowering-dump after.txt`.
+lowering-dump out *folders="../gdsyntax/tests/godot":
+    cargo run --release --quiet --bin lowering -- dump {{out}} {{folders}}

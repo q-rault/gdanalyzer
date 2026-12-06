@@ -24,10 +24,28 @@ use crate::script::{
 };
 use crate::variant::Variant;
 use gdsyntax::SyntaxKind::{self, *};
-use gdsyntax::{SyntaxNode, SyntaxToken, SyntaxTree};
+use gdsyntax::SyntaxTree;
+
+mod flat;
+use flat::{CElement, CNode, CToken, Flat};
 
 /// (start_line, start_column, end_line, end_column), as Godot's tokens.
 type Ext = (i32, i32, i32, i32);
+
+/// Where a syntax node starts and ends.
+#[derive(Default)]
+struct Bounds {
+    /// Its first code token (not trivia, a newline or indentation).
+    start: Ext,
+    /// The last token Godot's parser advanced over inside it: dedents don't
+    /// move extents.
+    end: Ext,
+    /// The end of a declaration or simple statement: Godot completes it
+    /// before `end_statement()` reads its newline or semicolon.
+    end_stmt: Ext,
+    /// From its first code token to its last.
+    span: TextRange,
+}
 
 /// Parse `source` with gdsyntax and lower it: the tree, errors and warnings
 /// Godot's parser leaves.
@@ -64,9 +82,12 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
         source.len(),
         source.bytes().filter(|&b| b == b'\n').count() as i32 + 2,
     );
+    let flat = Flat::new(syntax);
+    // About one of Godot's nodes for every three syntax elements.
+    p.tree.nodes.reserve(flat.len() / 3);
     let mut l = Lowerer {
         p: &mut p,
-        syntax,
+        f: &flat,
         eof,
         pending_annotations: vec![],
         current_class: None,
@@ -80,7 +101,7 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
 
 struct Lowerer<'a> {
     p: &'a mut ParsedScript,
-    syntax: &'a SyntaxTree,
+    f: &'a Flat<'a>,
     /// The source length, and the line of Godot's end-of-file token: its
     /// tokenizer adds a newline when it reaches the end, so that line is
     /// one past the last one, two if the file ends with a newline.
@@ -96,90 +117,48 @@ struct Lowerer<'a> {
 
 // ---- Tokens of the lossless tree ----
 
-fn tokens(node: &SyntaxNode) -> impl DoubleEndedIterator<Item = SyntaxToken> + use<> {
-    node.descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .collect::<Vec<_>>()
-        .into_iter()
-}
-
-/// The first token of `node` that `pred` accepts, without walking the whole
-/// subtree. rowan's `first_token`/`next_token` stop at an empty node (an
-/// empty block, in code with an analyzer error): then search the subtree.
-fn find_forward(node: &SyntaxNode, pred: impl Fn(&SyntaxToken) -> bool) -> Option<SyntaxToken> {
-    let end = node.text_range().end();
-    let found = std::iter::successors(node.first_token(), |t| t.next_token())
-        .take_while(|t| t.text_range().start() < end)
-        .find(|t| pred(t));
-    found.or_else(|| tokens(node).find(|t| pred(t)))
-}
-
-/// The tokens of `node` from its last, backwards (see `find_forward`).
-fn backward(node: &SyntaxNode) -> Box<dyn Iterator<Item = SyntaxToken>> {
-    let range = node.text_range();
-    match node.last_token() {
-        Some(t) if t.text_range().end() == range.end() => Box::new(
-            std::iter::successors(Some(t), |t| t.prev_token())
-                .take_while(move |t| t.text_range().end() > range.start()),
-        ),
-        _ => Box::new(tokens(node).rev()),
-    }
-}
-
 /// A token Godot's parser sees (not trivia).
-fn is_godot_token(t: &SyntaxToken) -> bool {
+fn is_godot_token(t: &CToken) -> bool {
     !t.kind().is_trivia()
 }
 
-fn is_code(t: &SyntaxToken) -> bool {
+fn is_code(t: &CToken) -> bool {
     is_godot_token(t) && !matches!(t.kind(), NEWLINE | INDENT | DEDENT)
 }
 
-/// The range of `node` from its first code token to its last: without the
-/// trivia, newlines and indentation around it. Empty, at the node's start,
-/// if it has no code.
-fn code_range(node: &SyntaxNode) -> TextRange {
-    match (find_forward(node, is_code), backward(node).find(is_code)) {
-        (Some(first), Some(last)) => {
-            TextRange::new(first.text_range().start(), last.text_range().end())
-        }
-        _ => TextRange::empty(node.text_range().start()),
-    }
-}
-
-fn child_token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
+fn child_token<'a>(node: &CNode<'a>, kind: SyntaxKind) -> Option<CToken<'a>> {
     node.children_with_tokens()
         .filter_map(|e| e.into_token())
         .find(|t| t.kind() == kind)
 }
 
-fn has_child_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+fn has_child_token(node: &CNode, kind: SyntaxKind) -> bool {
     child_token(node, kind).is_some()
 }
 
 /// The name declared after the keyword `after` (or first, if `after` is
 /// `None`): an identifier, or a keyword allowed as one (`match`, `PI`...).
-fn name_after(node: &SyntaxNode, after: Option<SyntaxKind>) -> Option<SyntaxToken> {
+fn name_after<'a>(node: &CNode<'a>, after: Option<SyntaxKind>) -> Option<CToken<'a>> {
     let mut seen = after.is_none();
     for e in node.children_with_tokens() {
         match e {
-            gdsyntax::rowan::NodeOrToken::Token(t) if t.kind().is_trivia() => {}
-            gdsyntax::rowan::NodeOrToken::Token(t) if seen => {
+            CElement::Token(t) if t.kind().is_trivia() => {}
+            CElement::Token(t) if seen => {
                 let name = matches!(
                     t.kind(),
                     IDENTIFIER | MATCH_KW | WHEN_KW | CONST_PI | CONST_TAU | CONST_INF | CONST_NAN
                 );
                 return name.then_some(t);
             }
-            gdsyntax::rowan::NodeOrToken::Token(t) if Some(t.kind()) == after => seen = true,
-            gdsyntax::rowan::NodeOrToken::Node(_) if seen => return None,
+            CElement::Token(t) if Some(t.kind()) == after => seen = true,
+            CElement::Node(_) if seen => return None,
             _ => {}
         }
     }
     None
 }
 
-fn child_node(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
+fn child_node<'a>(node: &CNode<'a>, kind: SyntaxKind) -> Option<CNode<'a>> {
     node.children().find(|n| n.kind() == kind)
 }
 
@@ -220,23 +199,23 @@ fn is_pattern(kind: SyntaxKind) -> bool {
     )
 }
 
-fn expressions(node: &SyntaxNode) -> Vec<SyntaxNode> {
+fn expressions<'a>(node: &CNode<'a>) -> Vec<CNode<'a>> {
     node.children()
         .filter(|n| is_expression(n.kind()))
         .collect()
 }
 
-fn first_expression(node: &SyntaxNode) -> Option<SyntaxNode> {
+fn first_expression<'a>(node: &CNode<'a>) -> Option<CNode<'a>> {
     node.children().find(|n| is_expression(n.kind()))
 }
 
 /// The expression right after a token of `kind`, among `node`'s children.
-fn expression_after(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
+fn expression_after<'a>(node: &CNode<'a>, kind: SyntaxKind) -> Option<CNode<'a>> {
     let mut seen = false;
     for e in node.children_with_tokens() {
         match e {
-            gdsyntax::rowan::NodeOrToken::Token(t) if t.kind() == kind => seen = true,
-            gdsyntax::rowan::NodeOrToken::Node(n) if seen && is_expression(n.kind()) => {
+            CElement::Token(t) if t.kind() == kind => seen = true,
+            CElement::Node(n) if seen && is_expression(n.kind()) => {
                 return Some(n);
             }
             _ => {}
@@ -246,7 +225,7 @@ fn expression_after(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
 }
 
 /// `var x: = 1` and `const C := 1`: a colon followed by `=`.
-fn infers_type(node: &SyntaxNode) -> bool {
+fn infers_type(node: &CNode) -> bool {
     let code: Vec<SyntaxKind> = node
         .children_with_tokens()
         .filter(|e| e.as_token().is_none_or(|t| !t.kind().is_trivia()))
@@ -279,22 +258,23 @@ fn number_value(text: &str, is_float: bool) -> Variant {
     }
 }
 
-fn string_value(t: &SyntaxToken) -> String {
+fn string_value(t: &CToken) -> String {
     gdsyntax::literal::string_value(t.text()).unwrap_or_default()
 }
 
 impl Lowerer<'_> {
     // ---- Extents ----
 
-    fn ext(&self, t: &SyntaxToken) -> Ext {
+    fn ext(&self, t: &CToken) -> Ext {
         let r = t.text_range();
-        let s = self.syntax.position(r.start().into());
+        let (line, column, end_line, end_column) = t.position();
+        let (line, column) = (line as i32, column as i32);
         if t.kind() == NEWLINE {
             // Godot's newline token is one column wide, on its own line; the
             // one added at the end of a file without a final newline sits on
             // the last character.
-            let c = s.column as i32 - if t.text().is_empty() { 1 } else { 0 };
-            return (s.line as i32, c, s.line as i32, c + 1);
+            let c = column - if t.text().is_empty() { 1 } else { 0 };
+            return (line, c, line, c + 1);
         }
         let (len, eof_line) = self.eof;
         if usize::from(r.start()) == len {
@@ -304,26 +284,14 @@ impl Lowerer<'_> {
         if usize::from(r.end()) == len {
             // A token on the last character: the newline Godot adds while
             // reading it moves its end to the start of the next line.
-            return (s.line as i32, s.column as i32, eof_line, 1);
+            return (line, column, eof_line, 1);
         }
-        let e = self.syntax.position(r.end().into());
-        (
-            s.line as i32,
-            s.column as i32,
-            e.line as i32,
-            e.column as i32,
-        )
-    }
-
-    fn first_ext(&self, node: &SyntaxNode) -> Ext {
-        find_forward(node, is_code)
-            .map(|t| self.ext(&t))
-            .unwrap_or_default()
+        (line, column, end_line as i32, end_column as i32)
     }
 
     /// The first code token that isn't part of an annotation.
-    fn first_ext_after_annotations(&self, node: &SyntaxNode) -> Ext {
-        tokens(node)
+    fn first_ext_after_annotations(&self, node: &CNode) -> Ext {
+        node.tokens()
             .filter(is_code)
             .find(|t| {
                 !t.parent_ancestors()
@@ -334,33 +302,44 @@ impl Lowerer<'_> {
             .unwrap_or_default()
     }
 
-    /// The last token Godot's parser advanced over inside `node`: dedents
-    /// don't move extents.
-    fn last_ext(&self, node: &SyntaxNode) -> Ext {
-        backward(node)
-            .find(|t| is_godot_token(t) && !matches!(t.kind(), DEDENT | INDENT))
-            .map(|t| self.ext(&t))
-            .unwrap_or_default()
-    }
-
-    /// The end of a declaration or simple statement: Godot completes it
-    /// before `end_statement()` reads its newline or semicolon.
-    fn last_ext_stmt(&self, node: &SyntaxNode) -> Ext {
-        backward(node)
-            .find(|t| {
-                if !is_godot_token(t) || matches!(t.kind(), DEDENT | INDENT) {
-                    return false;
+    /// Where `node` starts and ends, for Godot and in the source, from one
+    /// look at its first tokens and one at its last ones.
+    fn bounds(&self, node: &CNode) -> Bounds {
+        let first = node.tokens().find(is_code);
+        let (mut last, mut last_stmt, mut last_code) = (None, None, None);
+        for t in node.tokens().rev() {
+            if !is_godot_token(&t) || matches!(t.kind(), DEDENT | INDENT) {
+                continue;
+            }
+            last.get_or_insert(t);
+            if last_stmt.is_none() {
+                let ends_statement = matches!(t.kind(), NEWLINE | SEMICOLON) && {
+                    let parent = t.parent();
+                    &parent == node || parent.kind() == PROPERTY
+                };
+                if !ends_statement {
+                    last_stmt = Some(t);
                 }
-                if matches!(t.kind(), NEWLINE | SEMICOLON) {
-                    let parent = t.parent().unwrap();
-                    if &parent == node || parent.kind() == PROPERTY {
-                        return false;
-                    }
+            }
+            if last_code.is_none() && is_code(&t) {
+                last_code = Some(t);
+            }
+            if last_stmt.is_some() && last_code.is_some() {
+                break;
+            }
+        }
+        let ext = |t: Option<CToken>| t.map(|t| self.ext(&t)).unwrap_or_default();
+        Bounds {
+            start: ext(first),
+            end: ext(last),
+            end_stmt: ext(last_stmt),
+            span: match (first, last_code) {
+                (Some(first), Some(last)) => {
+                    TextRange::new(first.text_range().start(), last.text_range().end())
                 }
-                true
-            })
-            .map(|t| self.ext(&t))
-            .unwrap_or_default()
+                _ => TextRange::empty(node.text_range().start()),
+            },
+        }
     }
 
     fn set_ext(&mut self, id: NodeId, start: Ext, end: Ext) {
@@ -391,11 +370,15 @@ impl Lowerer<'_> {
     // ---- Scopes ----
 
     fn get_local(&self, suite: Option<NodeId>, name: &str) -> Option<Local> {
+        self.find_local(suite, name).cloned()
+    }
+
+    fn find_local(&self, suite: Option<NodeId>, name: &str) -> Option<&Local> {
         let mut s = suite;
         while let Some(id) = s {
             let data = self.p.tree.suite(id);
             if let Some(i) = data.locals_indices.get(name) {
-                return Some(data.locals[*i].clone());
+                return Some(&data.locals[*i]);
             }
             s = data.parent_block;
         }
@@ -435,10 +418,10 @@ impl Lowerer<'_> {
 
     /// `parse_identifier()`: every identifier, declared names and attribute
     /// names included, is looked up among the locals in scope.
-    fn identifier(&mut self, t: &SyntaxToken) -> NodeId {
-        let name = t.text().to_string();
+    fn identifier(&mut self, t: &CToken) -> NodeId {
+        let name = t.text();
         let id = self.add(Kind::Identifier {
-            name: name.clone(),
+            name: name.to_string(),
             source: IdentifierSource::Undefined,
             source_node: None,
             suite: self.current_suite,
@@ -448,8 +431,9 @@ impl Lowerer<'_> {
         let e = self.ext(t);
         self.set_ext(id, e, e);
         self.p.tree[id].span = t.text_range();
-        if let Some(local) = self.get_local(self.current_suite, &name) {
-            let source = match local.kind {
+        if let Some(local) = self.find_local(self.current_suite, name) {
+            let (kind, node, function) = (local.kind, local.node, local.source_function);
+            let source = match kind {
                 LocalKind::Constant => IdentifierSource::LocalConstant,
                 LocalKind::Variable => IdentifierSource::LocalVariable,
                 LocalKind::Parameter => IdentifierSource::FunctionParameter,
@@ -464,10 +448,10 @@ impl Lowerer<'_> {
             } = &mut self.p.tree[id].kind
             {
                 *s = source;
-                *source_node = Some(local.node);
-                *source_function = local.source_function;
+                *source_node = Some(node);
+                *source_function = function;
             }
-            self.add_usage(local.node, 1);
+            self.add_usage(node, 1);
         }
         id
     }
@@ -475,7 +459,7 @@ impl Lowerer<'_> {
     // ---- Program and classes ----
 
     fn program(&mut self) {
-        let root = self.syntax.root().clone();
+        let root = self.f.root();
         let head = self.add(Kind::Class(Box::default()));
         self.p.head = Some(head);
         {
@@ -485,14 +469,14 @@ impl Lowerer<'_> {
         self.p.tree.class_mut(head).fqcn = self.p.script_path.clone();
         self.current_class = Some(head);
 
-        if !tokens(&root).any(|t| is_code(&t)) {
+        if !root.tokens().any(|t| is_code(&t)) {
             let nd = self.add(Kind::Pass);
             self.p.tree[nd].start_line = 1;
             self.p.push_warning(nd, "EMPTY_FILE", vec![]);
         }
 
         // The script's prologue: annotations, doc strings, class_name, extends.
-        let children: Vec<SyntaxNode> = root.children().collect();
+        let children: Vec<CNode> = root.children().collect();
         let mut pending: Vec<NodeId> = Vec::new();
         let mut i = 0;
         let mut seen_class_or_extends = false;
@@ -572,12 +556,12 @@ impl Lowerer<'_> {
         self.class_body(&children[i.min(children.len())..], pending);
 
         // Godot ends the script's class at the end-of-file token.
-        let source = self.syntax.source();
-        let end_line = source.matches('\n').count() as i32 + if source.is_empty() { 1 } else { 2 };
+        let end_line = if self.eof.0 == 0 { 1 } else { self.eof.1 };
+        let span = self.bounds(&root).span;
         let n = &mut self.p.tree[head];
         n.end_line = end_line;
         n.end_column = 1;
-        n.span = code_range(&root);
+        n.span = span;
     }
 
     fn add_member_group(&mut self, annotation: NodeId) {
@@ -591,7 +575,7 @@ impl Lowerer<'_> {
         });
     }
 
-    fn extends(&mut self, node: &SyntaxNode) {
+    fn extends(&mut self, node: &CNode) {
         self.class_mut().extends_used = true;
         for t in node.children_with_tokens().filter_map(|e| e.into_token()) {
             match t.kind() {
@@ -608,7 +592,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn class_body(&mut self, members: &[SyntaxNode], pending: Vec<NodeId>) {
+    fn class_body(&mut self, members: &[CNode], pending: Vec<NodeId>) {
         self.pending_annotations.extend(pending);
         for member in members {
             match member.kind() {
@@ -656,7 +640,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn class_member(&mut self, node: &SyntaxNode, member_kind: &str, mut annotations: Vec<NodeId>) {
+    fn class_member(&mut self, node: &CNode, member_kind: &str, mut annotations: Vec<NodeId>) {
         for a in node.children().filter(|n| n.kind() == ANNOTATION_NODE) {
             let annotation = self.annotation(&a);
             annotations.push(annotation);
@@ -709,7 +693,8 @@ impl Lowerer<'_> {
         }
     }
 
-    fn class(&mut self, node: &SyntaxNode) -> NodeId {
+    fn class(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let n_class = self.add(Kind::Class(Box::default()));
         let start = self.ext(&child_token(node, CLASS_KW).unwrap());
         let previous_class = self.current_class;
@@ -731,19 +716,20 @@ impl Lowerer<'_> {
             self.extends(&extends);
         }
         if let Some(body) = child_node(node, CLASS_BODY) {
-            let members: Vec<SyntaxNode> = body.children().collect();
+            let members: Vec<CNode> = body.children().collect();
             self.class_body(&members, vec![]);
         }
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(n_class, start, end);
-        self.p.tree[n_class].span = code_range(node);
+        self.p.tree[n_class].span = bounds.span;
         self.current_class = previous_class;
         n_class
     }
 
     // ---- Members ----
 
-    fn variable(&mut self, node: &SyntaxNode, is_static: bool, allow_property: bool) -> NodeId {
+    fn variable(&mut self, node: &CNode, is_static: bool, allow_property: bool) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, VAR_KW).unwrap());
         let ident = name_after(node, Some(VAR_KW)).unwrap();
         let identifier = self.identifier(&ident);
@@ -773,20 +759,20 @@ impl Lowerer<'_> {
             Some(property) => {
                 let style = self.property(variable, &property);
                 if style == PropertyStyle::SetGet {
-                    self.last_ext_stmt(node)
+                    bounds.end_stmt
                 } else {
-                    self.last_ext(node)
+                    bounds.end
                 }
             }
-            None => self.last_ext_stmt(node),
+            None => bounds.end_stmt,
         };
         self.set_ext(variable, start, end);
-        self.p.tree[variable].span = code_range(node);
+        self.p.tree[variable].span = bounds.span;
         variable
     }
 
-    fn property(&mut self, variable: NodeId, property: &SyntaxNode) -> PropertyStyle {
-        let accessors: Vec<SyntaxNode> = property
+    fn property(&mut self, variable: NodeId, property: &CNode) -> PropertyStyle {
+        let accessors: Vec<CNode> = property
             .children()
             .filter(|n| matches!(n.kind(), SETTER | GETTER))
             .collect();
@@ -912,14 +898,15 @@ impl Lowerer<'_> {
                 }
             }
             self.current_function = previous_function;
-            let end = self.last_ext(&accessor);
-            self.set_ext(function, keyword, end);
-            self.p.tree[function].span = code_range(&accessor);
+            let bounds = self.bounds(&accessor);
+            self.set_ext(function, keyword, bounds.end);
+            self.p.tree[function].span = bounds.span;
         }
         style
     }
 
-    fn constant(&mut self, node: &SyntaxNode) -> NodeId {
+    fn constant(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, CONST_KW).unwrap());
         let identifier = self.identifier(&name_after(node, Some(CONST_KW)).unwrap());
         let mut a = ParsedScript::new_assignable(identifier);
@@ -931,13 +918,14 @@ impl Lowerer<'_> {
             a.datatype_specifier = ty;
             a.initializer = initializer;
         }
-        let end = self.last_ext_stmt(node);
+        let end = bounds.end_stmt;
         self.set_ext(constant, start, end);
-        self.p.tree[constant].span = code_range(node);
+        self.p.tree[constant].span = bounds.span;
         constant
     }
 
-    fn parameter(&mut self, node: &SyntaxNode) -> NodeId {
+    fn parameter(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let ident = node
             .children_with_tokens()
             .filter_map(|e| e.into_token())
@@ -954,13 +942,14 @@ impl Lowerer<'_> {
             a.datatype_specifier = ty;
             a.initializer = initializer;
         }
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(parameter, start, end);
-        self.p.tree[parameter].span = code_range(node);
+        self.p.tree[parameter].span = bounds.span;
         parameter
     }
 
-    fn signal(&mut self, node: &SyntaxNode) -> NodeId {
+    fn signal(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, SIGNAL_KW).unwrap());
         let identifier = self.identifier(&name_after(node, Some(SIGNAL_KW)).unwrap());
         let signal = self.add(Kind::Signal {
@@ -978,7 +967,7 @@ impl Lowerer<'_> {
                 };
                 let dup = matches!(&self.p.tree[signal].kind, Kind::Signal { parameters_indices, .. } if parameters_indices.contains_key(&name));
                 if dup {
-                    let at = self.last_ext(&param);
+                    let at = self.bounds(&param).end;
                     self.error(
                         format!(
                             "Parameter with name \"{name}\" was already declared for this signal."
@@ -996,13 +985,14 @@ impl Lowerer<'_> {
                 }
             }
         }
-        let end = self.last_ext_stmt(node);
+        let end = bounds.end_stmt;
         self.set_ext(signal, start, end);
-        self.p.tree[signal].span = code_range(node);
+        self.p.tree[signal].span = bounds.span;
         signal
     }
 
-    fn enumeration(&mut self, node: &SyntaxNode) -> NodeId {
+    fn enumeration(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, ENUM_KW).unwrap());
         let enum_node = self.add(Kind::Enum {
             identifier: None,
@@ -1070,13 +1060,14 @@ impl Lowerer<'_> {
                 });
             }
         }
-        let end = self.last_ext_stmt(node);
+        let end = bounds.end_stmt;
         self.set_ext(enum_node, start, end);
-        self.p.tree[enum_node].span = code_range(node);
+        self.p.tree[enum_node].span = bounds.span;
         enum_node
     }
 
-    fn function(&mut self, node: &SyntaxNode, is_static: bool) -> NodeId {
+    fn function(&mut self, node: &CNode, is_static: bool) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, FUNC_KW).unwrap());
         let function = self.add(Kind::Function(Box::default()));
         self.p.tree.function_mut(function).is_static = is_static;
@@ -1100,16 +1091,9 @@ impl Lowerer<'_> {
             None => {
                 // A bodyless function: Godot puts its empty body on the
                 // token after the declaration.
-                let next = node.last_token().and_then(|t| {
-                    let mut t = t.next_token();
-                    while let Some(x) = &t {
-                        if is_godot_token(x) && x.kind() != NEWLINE {
-                            break;
-                        }
-                        t = x.next_token();
-                    }
-                    t
-                });
+                let next = node
+                    .tokens_after()
+                    .find(|x| is_godot_token(x) && x.kind() != NEWLINE);
                 let e = match next {
                     // Godot's indent and dedent tokens are one column wide.
                     Some(t) if matches!(t.kind(), INDENT | DEDENT) => {
@@ -1121,18 +1105,18 @@ impl Lowerer<'_> {
                     None => (self.eof.1, 1, self.eof.1, 1),
                 };
                 self.set_ext(body, e, e);
-                self.p.tree[body].span = TextRange::empty(code_range(node).end());
+                self.p.tree[body].span = TextRange::empty(bounds.span.end());
                 self.p.tree.function_mut(function).body = Some(body);
             }
         }
         self.current_function = previous_function;
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(function, start, end);
-        self.p.tree[function].span = code_range(node);
+        self.p.tree[function].span = bounds.span;
         function
     }
 
-    fn signature(&mut self, function: NodeId, body: NodeId, node: &SyntaxNode, ty: &str) {
+    fn signature(&mut self, function: NodeId, body: NodeId, node: &CNode, ty: &str) {
         if let Some(list) = child_node(node, PARAM_LIST) {
             for param in list.children().filter(|n| n.kind() == PARAM) {
                 let is_rest = has_child_token(&param, PERIOD_PERIOD_PERIOD);
@@ -1148,7 +1132,7 @@ impl Lowerer<'_> {
                     .parameters_indices
                     .contains_key(&name)
                 {
-                    let at = self.last_ext(&param);
+                    let at = self.bounds(&param).end;
                     self.error(
                         format!(
                             "Parameter with name \"{name}\" was already declared for this {ty}."
@@ -1189,7 +1173,8 @@ impl Lowerer<'_> {
         }
     }
 
-    fn annotation(&mut self, node: &SyntaxNode) -> NodeId {
+    fn annotation(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let t = child_token(node, ANNOTATION).unwrap();
         let start = self.ext(&t);
         let annotation = self.add(Kind::Annotation {
@@ -1205,15 +1190,16 @@ impl Lowerer<'_> {
         if let Kind::Annotation { arguments: a, .. } = &mut self.p.tree[annotation].kind {
             *a = arguments;
         }
-        let end = self.last_ext_stmt(node);
+        let end = bounds.end_stmt;
         self.set_ext(annotation, start, end);
-        self.p.tree[annotation].span = code_range(node);
+        self.p.tree[annotation].span = bounds.span;
         annotation
     }
 
     // ---- Statements ----
 
-    fn block(&mut self, node: &SyntaxNode, existing: Option<NodeId>, for_lambda: bool) -> NodeId {
+    fn block(&mut self, node: &CNode, existing: Option<NodeId>, for_lambda: bool) -> NodeId {
+        let bounds = self.bounds(node);
         let suite = existing.unwrap_or_else(|| self.add(Kind::Suite(Box::default())));
         let parent = self.current_suite;
         let parent_in_loop = parent.is_some_and(|p| self.p.tree.suite(p).is_in_loop);
@@ -1227,28 +1213,16 @@ impl Lowerer<'_> {
             }
         }
         self.current_suite = Some(suite);
-        let (mut start, mut end) = (self.first_ext(node), self.last_ext(node));
-        if find_forward(node, is_code).is_none() {
+        let (mut start, mut end) = (bounds.start, bounds.end);
+        if bounds.span.is_empty() {
             // An empty block (`func(): pass` missing its body is an analyzer
             // error): Godot puts it on the token that follows.
-            // (rowan's `next_token` stops at an empty node: look it up by offset.)
-            let mut t = self
-                .syntax
-                .root()
-                .token_at_offset(node.text_range().end())
-                .right_biased();
-            while let Some(x) = &t {
-                if is_code(x) {
-                    break;
-                }
-                t = x.next_token();
-            }
-            if let Some(t) = t {
+            if let Some(t) = node.tokens_after().find(is_code) {
                 (start, end) = (self.ext(&t), self.ext(&t));
             }
         }
         self.set_ext(suite, start, end);
-        self.p.tree[suite].span = code_range(node);
+        self.p.tree[suite].span = bounds.span;
         for child in node.children() {
             let Some(statement) = self.statement(&child) else {
                 continue;
@@ -1293,7 +1267,7 @@ impl Lowerer<'_> {
         suite
     }
 
-    fn statement(&mut self, node: &SyntaxNode) -> Option<NodeId> {
+    fn statement(&mut self, node: &CNode) -> Option<NodeId> {
         let unreachable = {
             let s = self.suite();
             s.has_return && !s.has_unreachable_code
@@ -1331,7 +1305,7 @@ impl Lowerer<'_> {
                 let r = self.add(kind);
                 let e = self.ext(&keyword(kw).unwrap());
                 self.set_ext(r, e, e);
-                self.p.tree[r].span = code_range(node);
+                self.p.tree[r].span = self.bounds(node).span;
                 Some(r)
             }
             VAR => Some(self.variable(node, false, false)),
@@ -1350,9 +1324,10 @@ impl Lowerer<'_> {
                 if let Kind::Return { value: v, .. } = &mut self.p.tree[n_return].kind {
                     *v = value;
                 }
-                let end = self.last_ext_stmt(node);
+                let bounds = self.bounds(node);
+                let end = bounds.end_stmt;
                 self.set_ext(n_return, start, end);
-                self.p.tree[n_return].span = code_range(node);
+                self.p.tree[n_return].span = bounds.span;
                 self.suite().has_return = true;
                 Some(n_return)
             }
@@ -1368,9 +1343,10 @@ impl Lowerer<'_> {
                 let condition = exprs.first().map(|e| self.expression(e));
                 let message = exprs.get(1).map(|e| self.expression(e));
                 self.p.tree[assert].kind = Kind::Assert { condition, message };
-                let end = self.last_ext_stmt(node);
+                let bounds = self.bounds(node);
+                let end = bounds.end_stmt;
                 self.set_ext(assert, start, end);
-                self.p.tree[assert].span = code_range(node);
+                self.p.tree[assert].span = bounds.span;
                 Some(assert)
             }
             EXPR_STMT => {
@@ -1407,9 +1383,9 @@ impl Lowerer<'_> {
         result
     }
 
-    fn if_statement(&mut self, node: &SyntaxNode) -> NodeId {
+    fn if_statement(&mut self, node: &CNode) -> NodeId {
         let kw = child_token(node, IF_KW).unwrap();
-        let clauses: Vec<SyntaxNode> = node
+        let clauses: Vec<CNode> = node
             .children()
             .filter(|n| matches!(n.kind(), ELIF_CLAUSE | ELSE_CLAUSE))
             .collect();
@@ -1418,7 +1394,7 @@ impl Lowerer<'_> {
 
     /// An `if` or `elif` with the clauses after it: Godot nests each `elif`
     /// in the `else` block of the one before.
-    fn if_chain(&mut self, kw: &SyntaxToken, node: &SyntaxNode, rest: &[SyntaxNode]) -> NodeId {
+    fn if_chain(&mut self, kw: &CToken, node: &CNode, rest: &[CNode]) -> NodeId {
         let start = self.ext(kw);
         let n_if = self.add(Kind::If {
             condition: None,
@@ -1460,12 +1436,10 @@ impl Lowerer<'_> {
             true_block: Some(true_block),
             false_block,
         };
-        let end = self.last_ext(rest.last().unwrap_or(node));
+        let last = self.bounds(rest.last().unwrap_or(node));
+        let end = last.end;
         self.set_ext(n_if, start, end);
-        self.p.tree[n_if].span = TextRange::new(
-            kw.text_range().start(),
-            code_range(rest.last().unwrap_or(node)).end(),
-        );
+        self.p.tree[n_if].span = TextRange::new(kw.text_range().start(), last.span.end());
         if let Some(fb) = false_block {
             if self.p.tree.suite(fb).has_return && self.p.tree.suite(true_block).has_return {
                 self.suite().has_return = true;
@@ -1477,7 +1451,8 @@ impl Lowerer<'_> {
         n_if
     }
 
-    fn for_statement(&mut self, node: &SyntaxNode) -> NodeId {
+    fn for_statement(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, FOR_KW).unwrap());
         let n_for = self.add(Kind::For {
             variable: None,
@@ -1519,13 +1494,14 @@ impl Lowerer<'_> {
             list,
             loop_body: Some(loop_body),
         };
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(n_for, start, end);
-        self.p.tree[n_for].span = code_range(node);
+        self.p.tree[n_for].span = bounds.span;
         n_for
     }
 
-    fn while_statement(&mut self, node: &SyntaxNode) -> NodeId {
+    fn while_statement(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, WHILE_KW).unwrap());
         let n_while = self.add(Kind::While {
             condition: None,
@@ -1539,13 +1515,14 @@ impl Lowerer<'_> {
             condition,
             loop_body: Some(loop_body),
         };
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(n_while, start, end);
-        self.p.tree[n_while].span = code_range(node);
+        self.p.tree[n_while].span = bounds.span;
         n_while
     }
 
-    fn match_statement(&mut self, node: &SyntaxNode) -> NodeId {
+    fn match_statement(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.ext(&child_token(node, MATCH_KW).unwrap());
         let match_node = self.add(Kind::Match {
             test: None,
@@ -1589,9 +1566,9 @@ impl Lowerer<'_> {
                 branches.push(branch);
             }
         }
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(match_node, start, end);
-        self.p.tree[match_node].span = code_range(node);
+        self.p.tree[match_node].span = bounds.span;
         if all_have_return && have_wildcard {
             self.suite().has_return = true;
         }
@@ -1620,7 +1597,8 @@ impl Lowerer<'_> {
         }
     }
 
-    fn match_branch(&mut self, node: &SyntaxNode) -> NodeId {
+    fn match_branch(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
         let start = self.first_ext_after_annotations(node);
         let branch = self.add(Kind::MatchBranch {
             patterns: vec![],
@@ -1656,12 +1634,10 @@ impl Lowerer<'_> {
                 self.p.tree.suite_mut(gb).statements.push(g);
             }
             self.current_suite = parent_block;
-            let (s, e) = (
-                self.ext(&child_token(&guard, WHEN_KW).unwrap()),
-                self.last_ext(&guard),
-            );
+            let bounds = self.bounds(&guard);
+            let (s, e) = (self.ext(&child_token(&guard, WHEN_KW).unwrap()), bounds.end);
             self.set_ext(gb, s, e);
-            self.p.tree[gb].span = code_range(&guard);
+            self.p.tree[gb].span = bounds.span;
             has_wildcard = false;
             guard_body = Some(gb);
         }
@@ -1674,9 +1650,9 @@ impl Lowerer<'_> {
             has_wildcard,
             guard_body,
         };
-        let end = self.last_ext(node);
+        let end = bounds.end;
         self.set_ext(branch, start, end);
-        self.p.tree[branch].span = code_range(node);
+        self.p.tree[branch].span = bounds.span;
         branch
     }
 
@@ -1690,11 +1666,12 @@ impl Lowerer<'_> {
         })
     }
 
-    fn pattern(&mut self, node: &SyntaxNode, root: Option<NodeId>) -> Option<NodeId> {
+    fn pattern(&mut self, node: &CNode, root: Option<NodeId>) -> Option<NodeId> {
+        let bounds = self.bounds(node);
         let pattern = self.new_pattern(PatternKind::Literal);
-        let (start, end) = (self.first_ext(node), self.last_ext(node));
+        let (start, end) = (bounds.start, bounds.end);
         self.set_ext(pattern, start, end);
-        self.p.tree[pattern].span = code_range(node);
+        self.p.tree[pattern].span = bounds.span;
         let set_kind = |l: &mut Self, k: PatternKind| {
             if let Kind::Pattern { kind, .. } = &mut l.p.tree[pattern].kind {
                 *kind = k;
@@ -1756,9 +1733,9 @@ impl Lowerer<'_> {
                     let pair = match entry.kind() {
                         REST_PATTERN => {
                             let sub = self.new_pattern(PatternKind::Rest);
-                            let e = self.first_ext(&entry);
-                            self.set_ext(sub, e, e);
-                            self.p.tree[sub].span = code_range(&entry);
+                            let bounds = self.bounds(&entry);
+                            self.set_ext(sub, bounds.start, bounds.start);
+                            self.p.tree[sub].span = bounds.span;
                             (None, Some(sub))
                         }
                         DICT_PATTERN_ENTRY => {
@@ -1766,9 +1743,9 @@ impl Lowerer<'_> {
                                 .filter(|_| first_expression(&entry).is_none())
                             {
                                 let sub = self.new_pattern(PatternKind::Rest);
-                                let e = self.first_ext(&rest);
-                                self.set_ext(sub, e, e);
-                                self.p.tree[sub].span = code_range(&rest);
+                                let bounds = self.bounds(&rest);
+                                self.set_ext(sub, bounds.start, bounds.start);
+                                self.p.tree[sub].span = bounds.span;
                                 (None, Some(sub))
                             } else {
                                 let key = first_expression(&entry).map(|e| self.expression(&e));
@@ -1803,14 +1780,20 @@ impl Lowerer<'_> {
 
     // ---- Expressions ----
 
-    fn expression(&mut self, node: &SyntaxNode) -> NodeId {
+    fn expression(&mut self, node: &CNode) -> NodeId {
         let first_token = || {
             node.children_with_tokens()
                 .filter_map(|e| e.into_token())
                 .find(is_code)
         };
-        let (start, end) = (self.first_ext(node), self.last_ext(node));
-        let span = code_range(node);
+        // Names, parentheses and lambdas don't need theirs.
+        let Bounds {
+            start, end, span, ..
+        } = if matches!(node.kind(), NAME_REF | PAREN_EXPR | LAMBDA) {
+            Bounds::default()
+        } else {
+            self.bounds(node)
+        };
         match node.kind() {
             LITERAL => {
                 let t = first_token().unwrap();
@@ -2023,7 +2006,7 @@ impl Lowerer<'_> {
                     elements: vec![],
                     lua_style: false,
                 });
-                let entries: Vec<SyntaxNode> =
+                let entries: Vec<CNode> =
                     node.children().filter(|n| n.kind() == DICT_ENTRY).collect();
                 let lua_style = entries.first().is_some_and(|e| has_child_token(e, EQUAL));
                 let mut elements = vec![];
@@ -2203,7 +2186,7 @@ impl Lowerer<'_> {
                 call
             }
             GET_NODE => {
-                let toks: Vec<SyntaxToken> = node
+                let toks: Vec<CToken> = node
                     .children_with_tokens()
                     .filter_map(|e| e.into_token())
                     .filter(is_code)
@@ -2246,8 +2229,9 @@ impl Lowerer<'_> {
         }
     }
 
-    fn lambda(&mut self, node: &SyntaxNode) -> NodeId {
-        let (start, end) = (self.first_ext(node), self.last_ext(node));
+    fn lambda(&mut self, node: &CNode) -> NodeId {
+        let bounds = self.bounds(node);
+        let (start, end) = (bounds.start, bounds.end);
         let lambda = self.add(Kind::Lambda {
             function: NodeId(0),
             parent_function: self.current_function,
@@ -2286,9 +2270,9 @@ impl Lowerer<'_> {
         let body = self.block(&child_node(node, SUITE).unwrap(), Some(body), true);
         self.p.tree.function_mut(function).body = Some(body);
         self.set_ext(function, start, end);
-        self.p.tree[function].span = code_range(node);
+        self.p.tree[function].span = bounds.span;
         self.set_ext(lambda, start, end);
-        self.p.tree[lambda].span = code_range(node);
+        self.p.tree[lambda].span = bounds.span;
         self.current_function = previous_function;
         self.current_lambda = previous_lambda;
         if let Kind::Lambda { function: f, .. } = &mut self.p.tree[lambda].kind {
@@ -2299,22 +2283,17 @@ impl Lowerer<'_> {
 
     /// `parse_type()`. Godot allocates the type node before reading it, so
     /// it starts at the token before the type (`:`, `->`, `as`, `[`...).
-    fn type_(&mut self, node: &SyntaxNode, allow_void: bool) -> Option<NodeId> {
-        let mut before = node.first_token().and_then(|t| t.prev_token());
-        while let Some(t) = &before {
-            if is_code(t) {
-                break;
-            }
-            before = t.prev_token();
-        }
+    fn type_(&mut self, node: &CNode, allow_void: bool) -> Option<NodeId> {
+        let bounds = self.bounds(node);
+        let before = node.tokens_before().find(is_code);
         let start = before.map(|t| self.ext(&t)).unwrap_or_default();
-        let end = self.last_ext(node);
+        let end = bounds.end;
         let ty = self.add(Kind::Type {
             type_chain: vec![],
             container_types: vec![],
         });
         self.set_ext(ty, start, end);
-        self.p.tree[ty].span = code_range(node);
+        self.p.tree[ty].span = bounds.span;
         if has_child_token(node, VOID_KW) {
             return allow_void.then_some(ty);
         }

@@ -83,6 +83,20 @@ Godot's nodes do not span what the syntax tree's nodes span:
   goes to the next statement or member, even outside that block, as Godot
   keeps annotations on a stack.
 
+### One walk
+
+Walking rowan's tree allocates a cursor for every node and token visited,
+and the extents look at the same tokens many times: a node's first and last
+tokens, those of its parent, the token before a type. So `lower/flat.rs`
+first flattens gdsyntax's tree, walking rowan's green tree once without
+cursors: every node and token in one array, in source order, each node
+with the end of its subtree and each token with its line and column. The
+lowering then visits each syntax node once, and finds a node's start, end
+and span in one look at its first tokens and one at its last ones
+(`Lowerer::bounds`). `just lowering-dump` and `cargo run --release --bin
+lowering -- time` check that a change to the lowering leaves its output
+byte-identical and how long it takes.
+
 ### Spans
 
 Besides Godot's extents, each node keeps `span`, the exact bytes of the
@@ -104,8 +118,9 @@ range is resolved. Nodes Godot adds span what they stand for (see
 
 - Godot treats `PI`, `TAU`, `INF` and `NAN` as identifiers, not literals.
 - rowan's `first_token`, `last_token`, `next_token` and `prev_token` stop at
-  empty nodes (an empty block, a parameter ending in one): the lowering uses
-  `token_at_offset`, with a fallback that walks the subtree.
+  empty nodes (an empty block, a parameter ending in one). The flattened
+  tree (below) has no such case: a node's tokens are the tokens between it
+  and the end of its subtree.
 - `preload`'s path and `assert`'s arguments sit under an argument list.
 - A name can be a keyword token: `var match`, `when`, the built-in
   constants.
@@ -141,9 +156,9 @@ The comparison tool (`src/bin/lowering.rs`) is in the git history, at
   and a scope error placed before a syntax error is not reported first.
 - Script classes are known by name only (`analyzer::set_global_classes`),
   not as types; inheritance from scripts is not followed.
-- The lowering is not optimized: over Godot's 543 test scripts, the whole
-  check takes about 47 ms, of which gdsyntax 11 ms and the lowering about
-  29 ms, as it walks rowan nodes repeatedly.
+- Over Godot's 543 test scripts, the whole check takes about 25 ms, of
+  which gdsyntax 11 ms and the lowering 7 ms (it took 29 ms before the
+  tree was flattened).
 
 ## Following Godot
 
