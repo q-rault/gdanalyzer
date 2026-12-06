@@ -32,7 +32,22 @@ type Ext = (i32, i32, i32, i32);
 /// Parse `source` with gdsyntax and lower it: the tree, errors and warnings
 /// Godot's parser leaves.
 pub fn parse(source: &str, script_path: &str) -> ParsedScript {
-    let syntax = gdsyntax::parse(source);
+    lower(&gdsyntax::parse(source), script_path)
+}
+
+/// Lower a tree gdsyntax has parsed. Keep `syntax` to go from a node's
+/// [`span`](crate::ast::Node::span) back to the syntax tree:
+///
+/// ```
+/// let syntax = gdsyntax::parse("var speed := 2 * 3\n");
+/// let script = gdanalyzer::lower::lower(&syntax, "res://a.gd");
+/// let product = script.tree.nodes.iter().find(|n| matches!(n.kind, gdanalyzer::ast::Kind::BinaryOp { .. })).unwrap();
+/// assert_eq!(&syntax.source()[product.span], "2 * 3");
+/// let element = syntax.root().covering_element(product.span);
+/// assert_eq!(element.kind(), gdsyntax::SyntaxKind::BINARY_EXPR);
+/// ```
+pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
+    let source = syntax.source();
     let mut p = ParsedScript::new(script_path);
     let errors = syntax.errors();
     if !errors.is_empty() {
@@ -51,7 +66,7 @@ pub fn parse(source: &str, script_path: &str) -> ParsedScript {
     );
     let mut l = Lowerer {
         p: &mut p,
-        syntax: &syntax,
+        syntax,
         eof,
         pending_annotations: vec![],
         current_class: None,
@@ -118,6 +133,18 @@ fn is_godot_token(t: &SyntaxToken) -> bool {
 
 fn is_code(t: &SyntaxToken) -> bool {
     is_godot_token(t) && !matches!(t.kind(), NEWLINE | INDENT | DEDENT)
+}
+
+/// The range of `node` from its first code token to its last: without the
+/// trivia, newlines and indentation around it. Empty, at the node's start,
+/// if it has no code.
+fn code_range(node: &SyntaxNode) -> TextRange {
+    match (find_forward(node, is_code), backward(node).find(is_code)) {
+        (Some(first), Some(last)) => {
+            TextRange::new(first.text_range().start(), last.text_range().end())
+        }
+        _ => TextRange::empty(node.text_range().start()),
+    }
 }
 
 fn child_token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
@@ -420,6 +447,7 @@ impl Lowerer<'_> {
         });
         let e = self.ext(t);
         self.set_ext(id, e, e);
+        self.p.tree[id].span = t.text_range();
         if let Some(local) = self.get_local(self.current_suite, &name) {
             let source = match local.kind {
                 LocalKind::Constant => IdentifierSource::LocalConstant,
@@ -549,6 +577,7 @@ impl Lowerer<'_> {
         let n = &mut self.p.tree[head];
         n.end_line = end_line;
         n.end_column = 1;
+        n.span = code_range(&root);
     }
 
     fn add_member_group(&mut self, annotation: NodeId) {
@@ -707,6 +736,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext(node);
         self.set_ext(n_class, start, end);
+        self.p.tree[n_class].span = code_range(node);
         self.current_class = previous_class;
         n_class
     }
@@ -751,6 +781,7 @@ impl Lowerer<'_> {
             None => self.last_ext_stmt(node),
         };
         self.set_ext(variable, start, end);
+        self.p.tree[variable].span = code_range(node);
         variable
     }
 
@@ -825,6 +856,7 @@ impl Lowerer<'_> {
                 self.ext(&colon)
             };
             self.set_ext(identifier, id_ext, id_ext);
+            self.p.tree[identifier].span = child_token(&accessor, IDENTIFIER).unwrap().text_range();
             {
                 let f = self.p.tree.function_mut(function);
                 f.identifier = Some(identifier);
@@ -843,6 +875,7 @@ impl Lowerer<'_> {
                     let id = self.identifier(&pt);
                     let e = self.ext(&pt);
                     self.set_ext(parameter, e, e);
+                    self.p.tree[parameter].span = pt.text_range();
                     if let Kind::Parameter(a) = &mut self.p.tree[parameter].kind {
                         a.identifier = id;
                     }
@@ -881,6 +914,7 @@ impl Lowerer<'_> {
             self.current_function = previous_function;
             let end = self.last_ext(&accessor);
             self.set_ext(function, keyword, end);
+            self.p.tree[function].span = code_range(&accessor);
         }
         style
     }
@@ -899,6 +933,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext_stmt(node);
         self.set_ext(constant, start, end);
+        self.p.tree[constant].span = code_range(node);
         constant
     }
 
@@ -921,6 +956,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext(node);
         self.set_ext(parameter, start, end);
+        self.p.tree[parameter].span = code_range(node);
         parameter
     }
 
@@ -962,6 +998,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext_stmt(node);
         self.set_ext(signal, start, end);
+        self.p.tree[signal].span = code_range(node);
         signal
     }
 
@@ -1035,6 +1072,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext_stmt(node);
         self.set_ext(enum_node, start, end);
+        self.p.tree[enum_node].span = code_range(node);
         enum_node
     }
 
@@ -1083,12 +1121,14 @@ impl Lowerer<'_> {
                     None => (self.eof.1, 1, self.eof.1, 1),
                 };
                 self.set_ext(body, e, e);
+                self.p.tree[body].span = TextRange::empty(code_range(node).end());
                 self.p.tree.function_mut(function).body = Some(body);
             }
         }
         self.current_function = previous_function;
         let end = self.last_ext(node);
         self.set_ext(function, start, end);
+        self.p.tree[function].span = code_range(node);
         function
     }
 
@@ -1167,6 +1207,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext_stmt(node);
         self.set_ext(annotation, start, end);
+        self.p.tree[annotation].span = code_range(node);
         annotation
     }
 
@@ -1207,6 +1248,7 @@ impl Lowerer<'_> {
             }
         }
         self.set_ext(suite, start, end);
+        self.p.tree[suite].span = code_range(node);
         for child in node.children() {
             let Some(statement) = self.statement(&child) else {
                 continue;
@@ -1289,6 +1331,7 @@ impl Lowerer<'_> {
                 let r = self.add(kind);
                 let e = self.ext(&keyword(kw).unwrap());
                 self.set_ext(r, e, e);
+                self.p.tree[r].span = code_range(node);
                 Some(r)
             }
             VAR => Some(self.variable(node, false, false)),
@@ -1309,6 +1352,7 @@ impl Lowerer<'_> {
                 }
                 let end = self.last_ext_stmt(node);
                 self.set_ext(n_return, start, end);
+                self.p.tree[n_return].span = code_range(node);
                 self.suite().has_return = true;
                 Some(n_return)
             }
@@ -1326,6 +1370,7 @@ impl Lowerer<'_> {
                 self.p.tree[assert].kind = Kind::Assert { condition, message };
                 let end = self.last_ext_stmt(node);
                 self.set_ext(assert, start, end);
+                self.p.tree[assert].span = code_range(node);
                 Some(assert)
             }
             EXPR_STMT => {
@@ -1403,6 +1448,7 @@ impl Lowerer<'_> {
                 self.p.tree.suite_mut(else_block).statements.push(elif);
                 let (s, e) = (self.ext(&elif_kw), self.start_of(elif));
                 self.set_ext(else_block, s, e);
+                self.p.tree[else_block].span = self.p.tree[elif].span;
                 false_block = Some(else_block);
                 self.current_suite = previous_suite;
             } else {
@@ -1416,6 +1462,10 @@ impl Lowerer<'_> {
         };
         let end = self.last_ext(rest.last().unwrap_or(node));
         self.set_ext(n_if, start, end);
+        self.p.tree[n_if].span = TextRange::new(
+            kw.text_range().start(),
+            code_range(rest.last().unwrap_or(node)).end(),
+        );
         if let Some(fb) = false_block {
             if self.p.tree.suite(fb).has_return && self.p.tree.suite(true_block).has_return {
                 self.suite().has_return = true;
@@ -1471,6 +1521,7 @@ impl Lowerer<'_> {
         };
         let end = self.last_ext(node);
         self.set_ext(n_for, start, end);
+        self.p.tree[n_for].span = code_range(node);
         n_for
     }
 
@@ -1490,6 +1541,7 @@ impl Lowerer<'_> {
         };
         let end = self.last_ext(node);
         self.set_ext(n_while, start, end);
+        self.p.tree[n_while].span = code_range(node);
         n_while
     }
 
@@ -1539,6 +1591,7 @@ impl Lowerer<'_> {
         }
         let end = self.last_ext(node);
         self.set_ext(match_node, start, end);
+        self.p.tree[match_node].span = code_range(node);
         if all_have_return && have_wildcard {
             self.suite().has_return = true;
         }
@@ -1608,6 +1661,7 @@ impl Lowerer<'_> {
                 self.last_ext(&guard),
             );
             self.set_ext(gb, s, e);
+            self.p.tree[gb].span = code_range(&guard);
             has_wildcard = false;
             guard_body = Some(gb);
         }
@@ -1622,6 +1676,7 @@ impl Lowerer<'_> {
         };
         let end = self.last_ext(node);
         self.set_ext(branch, start, end);
+        self.p.tree[branch].span = code_range(node);
         branch
     }
 
@@ -1639,6 +1694,7 @@ impl Lowerer<'_> {
         let pattern = self.new_pattern(PatternKind::Literal);
         let (start, end) = (self.first_ext(node), self.last_ext(node));
         self.set_ext(pattern, start, end);
+        self.p.tree[pattern].span = code_range(node);
         let set_kind = |l: &mut Self, k: PatternKind| {
             if let Kind::Pattern { kind, .. } = &mut l.p.tree[pattern].kind {
                 *kind = k;
@@ -1702,6 +1758,7 @@ impl Lowerer<'_> {
                             let sub = self.new_pattern(PatternKind::Rest);
                             let e = self.first_ext(&entry);
                             self.set_ext(sub, e, e);
+                            self.p.tree[sub].span = code_range(&entry);
                             (None, Some(sub))
                         }
                         DICT_PATTERN_ENTRY => {
@@ -1711,6 +1768,7 @@ impl Lowerer<'_> {
                                 let sub = self.new_pattern(PatternKind::Rest);
                                 let e = self.first_ext(&rest);
                                 self.set_ext(sub, e, e);
+                                self.p.tree[sub].span = code_range(&rest);
                                 (None, Some(sub))
                             } else {
                                 let key = first_expression(&entry).map(|e| self.expression(&e));
@@ -1752,6 +1810,7 @@ impl Lowerer<'_> {
                 .find(is_code)
         };
         let (start, end) = (self.first_ext(node), self.last_ext(node));
+        let span = code_range(node);
         match node.kind() {
             LITERAL => {
                 let t = first_token().unwrap();
@@ -1771,6 +1830,7 @@ impl Lowerer<'_> {
                 };
                 let literal = self.add(Kind::Literal { value });
                 self.set_ext(literal, start, end);
+                self.p.tree[literal].span = span;
                 literal
             }
             NAME_REF => self.identifier(&first_token().unwrap()),
@@ -1779,6 +1839,7 @@ impl Lowerer<'_> {
                     current_class: self.current_class,
                 });
                 self.set_ext(s, start, end);
+                self.p.tree[s].span = span;
                 s
             }
             PAREN_EXPR => self.expression(&first_expression(node).unwrap()),
@@ -1800,6 +1861,7 @@ impl Lowerer<'_> {
                     operand,
                 };
                 self.set_ext(operation, start, end);
+                self.p.tree[operation].span = span;
                 operation
             }
             BINARY_EXPR => {
@@ -1853,6 +1915,7 @@ impl Lowerer<'_> {
                     right,
                 };
                 self.set_ext(operation, left_start, end);
+                self.p.tree[operation].span = span;
                 match not_node {
                     Some(n) => {
                         self.p.tree[n].kind = Kind::UnaryOp {
@@ -1860,6 +1923,7 @@ impl Lowerer<'_> {
                             operand: Some(operation),
                         };
                         self.set_ext(n, left_start, end);
+                        self.p.tree[n].span = span;
                         n
                     }
                     None => operation,
@@ -1882,6 +1946,7 @@ impl Lowerer<'_> {
                     false_expr,
                 };
                 self.set_ext(operation, s, end);
+                self.p.tree[operation].span = span;
                 operation
             }
             ASSIGNMENT => {
@@ -1928,6 +1993,7 @@ impl Lowerer<'_> {
                     *assigned_value = value;
                 }
                 self.set_ext(assignment, s, end);
+                self.p.tree[assignment].span = span;
                 assignment
             }
             AWAIT_EXPR => {
@@ -1935,6 +2001,7 @@ impl Lowerer<'_> {
                 let element = first_expression(node).map(|e| self.expression(&e));
                 self.p.tree[await_node].kind = Kind::Await { to_await: element };
                 self.set_ext(await_node, start, end);
+                self.p.tree[await_node].span = span;
                 if let Some(f) = self.current_function {
                     self.p.tree.function_mut(f).is_coroutine = true;
                 }
@@ -1948,6 +2015,7 @@ impl Lowerer<'_> {
                     .collect();
                 self.p.tree[array].kind = Kind::Array { elements };
                 self.set_ext(array, start, end);
+                self.p.tree[array].span = span;
                 array
             }
             DICT => {
@@ -1985,6 +2053,7 @@ impl Lowerer<'_> {
                     lua_style,
                 };
                 self.set_ext(dictionary, start, end);
+                self.p.tree[dictionary].span = span;
                 dictionary
             }
             ATTRIBUTE => {
@@ -2008,6 +2077,7 @@ impl Lowerer<'_> {
                     is_attribute: true,
                 };
                 self.set_ext(attribute, s, end);
+                self.p.tree[attribute].span = span;
                 attribute
             }
             SUBSCRIPT => {
@@ -2026,6 +2096,7 @@ impl Lowerer<'_> {
                     is_attribute: false,
                 };
                 self.set_ext(subscript, s, end);
+                self.p.tree[subscript].span = span;
                 subscript
             }
             CAST => {
@@ -2041,6 +2112,7 @@ impl Lowerer<'_> {
                     cast_type,
                 };
                 self.set_ext(cast, s, end);
+                self.p.tree[cast].span = span;
                 cast
             }
             TYPE_TEST => {
@@ -2062,6 +2134,7 @@ impl Lowerer<'_> {
                     test_type,
                 };
                 self.set_ext(type_test, s, end);
+                self.p.tree[type_test].span = span;
                 match not_node {
                     Some(n) => {
                         self.p.tree[n].kind = Kind::UnaryOp {
@@ -2069,6 +2142,7 @@ impl Lowerer<'_> {
                             operand: Some(type_test),
                         };
                         self.set_ext(n, s, end);
+                        self.p.tree[n].span = span;
                         n
                     }
                     None => type_test,
@@ -2125,6 +2199,7 @@ impl Lowerer<'_> {
                     is_static: false,
                 };
                 self.set_ext(call, s, end);
+                self.p.tree[call].span = span;
                 call
             }
             GET_NODE => {
@@ -2148,6 +2223,7 @@ impl Lowerer<'_> {
                     use_dollar,
                 });
                 self.set_ext(get_node, start, end);
+                self.p.tree[get_node].span = span;
                 get_node
             }
             PRELOAD => {
@@ -2162,6 +2238,7 @@ impl Lowerer<'_> {
                     *p = path;
                 }
                 self.set_ext(preload, start, end);
+                self.p.tree[preload].span = span;
                 preload
             }
             LAMBDA => self.lambda(node),
@@ -2209,7 +2286,9 @@ impl Lowerer<'_> {
         let body = self.block(&child_node(node, SUITE).unwrap(), Some(body), true);
         self.p.tree.function_mut(function).body = Some(body);
         self.set_ext(function, start, end);
+        self.p.tree[function].span = code_range(node);
         self.set_ext(lambda, start, end);
+        self.p.tree[lambda].span = code_range(node);
         self.current_function = previous_function;
         self.current_lambda = previous_lambda;
         if let Kind::Lambda { function: f, .. } = &mut self.p.tree[lambda].kind {
@@ -2235,6 +2314,7 @@ impl Lowerer<'_> {
             container_types: vec![],
         });
         self.set_ext(ty, start, end);
+        self.p.tree[ty].span = code_range(node);
         if has_child_token(node, VOID_KW) {
             return allow_void.then_some(ty);
         }

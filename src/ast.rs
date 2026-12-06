@@ -4,6 +4,7 @@
 
 use crate::types::DataType;
 use crate::variant::Variant;
+pub use gdsyntax::rowan::{TextRange, TextSize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -397,6 +398,20 @@ pub struct Node {
     pub start_column: i32,
     pub end_line: i32,
     pub end_column: i32,
+    /// The bytes of the source the node was lowered from: the range of
+    /// that gdsyntax node or token, without the comments, whitespace and
+    /// newlines around it (`syntax.root().covering_element(span)` finds it
+    /// back). Unlike the line and column extents above, which reproduce
+    /// Godot's, it is exact: a binary operation spans its operands, a
+    /// declaration its annotations on the same line, a parenthesized
+    /// expression its parentheses (but `(a)` lowers to `a`, which spans
+    /// `a` only). Nodes Godot's parser adds have the span of what they
+    /// stand for: an `elif`'s `else` block and the `if` in it span from
+    /// `elif` to the end of the chain, a `not in` or `is not` negation spans
+    /// the whole test, an inline setter or getter spans its accessor. An
+    /// empty body (a function without one, an `EMPTY_FILE` script) has an
+    /// empty span where it would start.
+    pub span: TextRange,
     pub annotations: Vec<NodeId>,
     pub datatype: DataType,
     // ExpressionNode
@@ -450,6 +465,7 @@ impl Tree {
             start_column: -1,
             end_line: -1,
             end_column: -1,
+            span: TextRange::default(),
             annotations: Vec::new(),
             datatype: DataType::default(),
             reduced: false,

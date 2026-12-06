@@ -83,6 +83,23 @@ Godot's nodes do not span what the syntax tree's nodes span:
   goes to the next statement or member, even outside that block, as Godot
   keeps annotations on a stack.
 
+### Spans
+
+Besides Godot's extents, each node keeps `span`, the exact bytes of the
+source it was lowered from: the range of that gdsyntax node or token without
+the comments, whitespace and newlines around it. `lower::lower` takes the
+gdsyntax tree, which the caller keeps, and `covering_element(span)` finds
+the syntax node back: hover, rename and fixes need that link.
+
+A span is a `TextRange`, not a `SyntaxNodePtr`. Many of Godot's nodes come
+from tokens (declared names, attribute names, a type's chain), which a
+`SyntaxNodePtr` cannot point at, and some have no syntax node at all: an
+`elif`'s `else` block, the negation of `not in`, inline accessors. A range
+is also `Copy` and `Send` and holds no part of rowan's tree, so the parsed
+script stays `Send`; the syntax kind a pointer would add is there when the
+range is resolved. Nodes Godot adds span what they stand for (see
+`ast::Node::span`).
+
 ### Pitfalls
 
 - Godot treats `PI`, `TAU`, `INF` and `NAN` as identifiers, not literals.
