@@ -101,6 +101,9 @@ struct Sig {
     is_coroutine: bool,
 }
 
+/// The name of unnamed enums, in their types (`UNNAMED_ENUM`).
+const UNNAMED_ENUM: &str = "<anonymous enum>";
+
 enum SigLookup {
     Found(Box<Sig>),
     NotFound,
@@ -157,6 +160,10 @@ pub struct Analyzer<'a> {
     resolving: HashSet<NodeId>,
     resolved: HashSet<NodeId>,
     owner_class: HashMap<NodeId, NodeId>,
+    /// The enum whose values are being resolved (`current_enum`).
+    current_enum: Option<NodeId>,
+    /// The index of the value `resolve_enum` is resolving.
+    current_enum_index: usize,
     /// Identifiers that name a constant the port knows is one: an enum, an
     /// enum value, or a constant with a known type (not a class or script).
     enum_refs: HashSet<NodeId>,
@@ -412,6 +419,8 @@ impl<'a> Analyzer<'a> {
             resolving: HashSet::new(),
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
+            current_enum: None,
+            current_enum_index: 0,
             enum_refs: HashSet::new(),
         }
     }
@@ -900,11 +909,18 @@ impl<'a> Analyzer<'a> {
     /// type resolved (members of this script are resolved on demand).
     fn member_hit(&mut self, c: &ClassRef, m: &Member) -> Hit {
         let local = c.script.is_none();
+        let parent_enum = m.enum_value.as_ref().and_then(|v| v.parent_enum);
         if local {
             match m.kind {
                 MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
                 MemberKind::Function => self.resolve_function_signature(m.node),
                 MemberKind::Class => self.resolve_class_inheritance(m.node),
+                MemberKind::Enum => self.resolve_enum(m.node),
+                MemberKind::EnumValue => {
+                    if let Some(e) = parent_enum {
+                        self.resolve_enum(e);
+                    }
+                }
                 _ => {}
             }
         }
@@ -954,7 +970,32 @@ impl<'a> Analyzer<'a> {
                 is_static = true;
                 node.datatype.clone()
             }
-            MemberKind::Enum | MemberKind::EnumValue | MemberKind::Group => {
+            MemberKind::Enum => {
+                is_static = true;
+                node.datatype.clone()
+            }
+            MemberKind::EnumValue => {
+                is_static = true;
+                let parent = parent_enum.map(|e| &tree[e]);
+                let index = m.enum_value.as_ref().map_or(0, |v| v.index as usize);
+                match parent {
+                    Some(e) if e.datatype.is_set() && !e.datatype.unknown => {
+                        if let Kind::Enum { values, .. } = &e.kind
+                            && let Some(v) = values.get(index)
+                            && v.resolved
+                        {
+                            value = Some(Variant::Int(v.value));
+                        }
+                        Self::type_from_metatype(&e.datatype)
+                    }
+                    _ => {
+                        let mut t = DataType::unknown();
+                        t.is_constant = true;
+                        t
+                    }
+                }
+            }
+            MemberKind::Group => {
                 is_static = true;
                 let mut t = DataType::unknown();
                 t.is_constant = true;
@@ -1186,6 +1227,12 @@ impl<'a> Analyzer<'a> {
             match m.kind {
                 MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
                 MemberKind::Function => self.resolve_function_signature(m.node),
+                MemberKind::Enum => self.resolve_enum(m.node),
+                MemberKind::EnumValue => {
+                    if let Some(e) = m.enum_value.as_ref().and_then(|v| v.parent_enum) {
+                        self.resolve_enum(e);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1254,6 +1301,118 @@ impl<'a> Analyzer<'a> {
 
         self.current_class = prev_class;
         self.current_function = prev_function;
+    }
+
+    /// `make_class_enum_type`, for an enum of a class of this script.
+    fn class_enum_type(&self, enum_name: &str, class: NodeId, meta: bool) -> DataType {
+        let fqcn = &self.p.tree.class(class).fqcn;
+        DataType {
+            kind: TypeKind::Enum,
+            type_source: TypeSource::AnnotatedExplicit,
+            builtin_type: if meta {
+                VariantType::Dictionary
+            } else {
+                VariantType::Int
+            },
+            enum_type: enum_name.to_string(),
+            is_constant: true,
+            is_meta_type: meta,
+            native_type: if fqcn.is_empty() {
+                enum_name.to_string()
+            } else {
+                format!("{fqcn}.{enum_name}")
+            },
+            class_type: Some(class),
+            script_path: self.p.script_path.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// `resolve_class_member` for an enum (named, or the values of an
+    /// unnamed one): its values, and its meta type on the enum node. An
+    /// enum with a value the port can't compute is an unknown type.
+    fn resolve_enum(&mut self, enum_node: NodeId) {
+        if self.resolved.contains(&enum_node) || self.resolving.contains(&enum_node) {
+            return;
+        }
+        let Kind::Enum { identifier, values } = self.node(enum_node).kind.clone() else {
+            return;
+        };
+        self.resolving.insert(enum_node);
+        let owner = match identifier {
+            Some(_) => self.owner_class.get(&enum_node).copied(),
+            None => values
+                .first()
+                .and_then(|v| self.owner_class.get(&v.identifier).copied()),
+        };
+        let Some(class) = owner.or(self.current_class) else {
+            self.resolving.remove(&enum_node);
+            return;
+        };
+        let prev_class = self.current_class.replace(class);
+        let prev_function = self.current_function.take();
+        let prev_static = std::mem::replace(&mut self.static_context, false);
+        let prev_enum = self.current_enum.replace(enum_node);
+        let prev_index = self.current_enum_index;
+        let enum_name = match identifier {
+            Some(i) => self.name(i),
+            None => UNNAMED_ENUM.to_string(),
+        };
+        let mut enum_type = self.class_enum_type(&enum_name, class, true);
+        let mut known = true;
+        let mut previous: Option<i64> = None;
+        for (j, element) in values.iter().enumerate() {
+            self.current_enum_index = j;
+            let value = match element.custom_value {
+                Some(cv) => {
+                    self.reduce_expression(cv, false);
+                    let t = self.dt(cv);
+                    if !self.node(cv).is_constant {
+                        if !t.unknown && !self.enum_refs.contains(&cv) {
+                            self.push_error("Enum values must be constant.", cv);
+                        }
+                        None
+                    } else {
+                        match self.node(cv).reduced_value {
+                            Variant::Int(i) => Some(i),
+                            _ => {
+                                self.push_error("Enum values must be integers.", cv);
+                                None
+                            }
+                        }
+                    }
+                }
+                None => match (j, previous) {
+                    (0, _) => Some(0),
+                    (_, Some(p)) => Some(p.wrapping_add(1)),
+                    (_, None) => None,
+                },
+            };
+            previous = value;
+            match value {
+                Some(v) => {
+                    if let Kind::Enum { values, .. } = &mut self.p.tree[enum_node].kind {
+                        values[j].value = v;
+                        values[j].resolved = true;
+                    }
+                    let name = self.name(element.identifier);
+                    enum_type.enum_values.push((name, v));
+                }
+                None => known = false,
+            }
+        }
+        if !known {
+            enum_type = DataType::unknown();
+            enum_type.is_constant = true;
+        }
+        self.set_dt(enum_node, enum_type);
+        self.current_enum = prev_enum;
+        self.current_enum_index = prev_index;
+        self.static_context = prev_static;
+        self.current_class = prev_class;
+        self.current_function = prev_function;
+        self.resolving.remove(&enum_node);
+        self.resolved.insert(enum_node);
     }
 
     /// Resolves a member variable or constant, on first use or in order.
@@ -1370,7 +1529,7 @@ impl<'a> Analyzer<'a> {
             ) {
                 Lookup::Found(hit) => match hit.kind {
                     HitKind::OwnClass | HitKind::Member(MemberKind::Class) => hit.datatype,
-                    HitKind::Member(MemberKind::Enum) => return DataType::unknown(),
+                    HitKind::Member(MemberKind::Enum) => hit.datatype,
                     HitKind::Member(MemberKind::Constant) if hit.datatype.is_meta_type => {
                         hit.datatype
                     }
@@ -1460,7 +1619,8 @@ impl<'a> Analyzer<'a> {
                 _ => return DataType::unknown(),
             }
         }
-        if result.kind == TypeKind::Class {
+        if result.kind == TypeKind::Class || (result.kind == TypeKind::Enum && result.is_meta_type)
+        {
             result = Self::type_from_metatype(&result);
             result.type_source = TypeSource::AnnotatedExplicit;
         }
@@ -1519,6 +1679,25 @@ impl<'a> Analyzer<'a> {
         None
     }
 
+    /// `is_type_compatible` with a source node: warns about integers used
+    /// as enum values.
+    fn is_type_compatible_at(
+        &mut self,
+        target: &DataType,
+        source: &DataType,
+        implicit: bool,
+        source_node: NodeId,
+    ) -> bool {
+        if target.kind == TypeKind::Enum
+            && !target.unknown
+            && source.kind == TypeKind::Builtin
+            && source.builtin_type == VariantType::Int
+        {
+            self.warn(source_node, "INT_AS_ENUM_WITHOUT_CAST", vec![]);
+        }
+        self.is_type_compatible(target, source, implicit)
+    }
+
     fn is_type_compatible(&self, target: &DataType, source: &DataType, implicit: bool) -> bool {
         if target.kind == TypeKind::Variant || source.kind == TypeKind::Variant {
             return true;
@@ -1528,6 +1707,14 @@ impl<'a> Analyzer<'a> {
                 source.kind == TypeKind::Builtin && target.builtin_type == source.builtin_type;
             if !valid && implicit {
                 valid = can_convert_strict(source.builtin_type, target.builtin_type);
+            }
+            if !valid
+                && target.builtin_type == VariantType::Int
+                && source.kind == TypeKind::Enum
+                && !source.is_meta_type
+            {
+                // Enum values are also integers.
+                valid = true;
             }
             if valid
                 && target.builtin_type == VariantType::Array
@@ -1553,6 +1740,15 @@ impl<'a> Analyzer<'a> {
                 }
             }
             return valid;
+        }
+        if target.kind == TypeKind::Enum {
+            if target.unknown || source.unknown {
+                return true;
+            }
+            if source.kind == TypeKind::Builtin && source.builtin_type == VariantType::Int {
+                return true;
+            }
+            return source.kind == TypeKind::Enum && source.native_type == target.native_type;
         }
         if source.kind == TypeKind::Builtin && source.builtin_type == VariantType::Nil {
             return true;
@@ -1614,7 +1810,11 @@ impl<'a> Analyzer<'a> {
         !t.unknown
             && matches!(
                 t.kind,
-                TypeKind::Builtin | TypeKind::Native | TypeKind::Variant | TypeKind::Class
+                TypeKind::Builtin
+                    | TypeKind::Native
+                    | TypeKind::Variant
+                    | TypeKind::Class
+                    | TypeKind::Enum
             )
             && t.container_element_types.iter().all(Self::checkable)
     }
@@ -1797,7 +1997,7 @@ impl<'a> Analyzer<'a> {
                 {
                     if init_type.is_variant() || !init_type.is_hard_type() {
                         // Unsafe but allowed.
-                    } else if !self.is_type_compatible(&specified, &init_type, true) {
+                    } else if !self.is_type_compatible_at(&specified, &init_type, true, init) {
                         if !is_constant && self.is_type_compatible(&init_type, &specified, false) {
                             // Downcast: allowed.
                         } else {
@@ -1823,24 +2023,41 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        let is_parameter = matches!(self.node(node).kind, Kind::Parameter { .. });
+        if has_specified
+            && !is_parameter
+            && specified.kind == TypeKind::Enum
+            && a.initializer.is_none()
+            && !specified.enum_values.iter().any(|(_, v)| *v == 0)
+        {
+            self.warn(node, "ENUM_VARIABLE_WITHOUT_DEFAULT", vec![name.clone()]);
+        }
         ty.is_constant = is_constant;
         ty.is_read_only = false;
         self.set_dt(node, ty);
     }
 
-    /// `update_const_expression_builtin_type`, for built-in types.
+    /// `update_const_expression_builtin_type`, for built-in and enum types.
     fn update_const_expression_builtin_type(&mut self, expr: NodeId, ty: &DataType, usage: &str) {
+        self.update_const_expression(expr, ty, usage, false);
+    }
+
+    fn update_const_expression(&mut self, expr: NodeId, ty: &DataType, usage: &str, is_cast: bool) {
         let expr_type = self.dt(expr);
-        if expr_type.unknown || !Self::checkable(&expr_type) {
+        if expr_type.unknown || !Self::checkable(&expr_type) || ty.unknown {
             return;
         }
         if expr_type.same_as(ty) {
             return;
         }
-        if ty.kind != TypeKind::Builtin {
+        if ty.kind != TypeKind::Builtin && ty.kind != TypeKind::Enum {
             return;
         }
-        if !self.is_type_compatible(ty, &expr_type, true) {
+        let is_enum_cast = is_cast
+            && ty.kind == TypeKind::Enum
+            && !ty.is_meta_type
+            && expr_type.builtin_type == VariantType::Int;
+        if !is_enum_cast && !self.is_type_compatible_at(ty, &expr_type, true, expr) {
             self.push_error(
                 format!(
                     "Cannot {usage} a value of type \"{}\" as \"{}\".",
@@ -1852,6 +2069,16 @@ impl<'a> Analyzer<'a> {
         }
         let value = self.node(expr).reduced_value.clone();
         let value_type = type_from_variant(&value);
+        if ty.kind == TypeKind::Enum
+            && let Variant::Int(i) = value
+            && !ty.enum_values.iter().any(|(_, v)| *v == i)
+        {
+            self.warn(
+                expr,
+                "INT_AS_ENUM_WITHOUT_MATCH",
+                vec![usage.to_string(), i.to_string(), ty.to_string()],
+            );
+        }
         if value_type.builtin_type == ty.builtin_type {
             self.set_dt(expr, ty.clone());
             return;
@@ -2034,6 +2261,10 @@ impl<'a> Analyzer<'a> {
             return;
         }
         self.p.tree.function_mut(f).resolved_signature = true;
+        // Resolved on first use too: in its own class's scope.
+        let owner = self.owner_class.get(&f).copied();
+        let new_class = owner.or(self.current_class);
+        let prev_class = std::mem::replace(&mut self.current_class, new_class);
         let prev_function = self.current_function.replace(f);
         let prev_static =
             std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
@@ -2058,15 +2289,41 @@ impl<'a> Analyzer<'a> {
             }
             self.is_shadowing(a.identifier, "function parameter", true);
         }
-        let ret = match fd.return_type {
-            Some(t) => self.resolve_datatype(t),
-            None => DataType {
-                kind: TypeKind::Variant,
-                ..Default::default()
-            },
+        let is_lambda = fd.source_lambda.is_some();
+        let function_name = fd.identifier.map(|i| self.name(i)).unwrap_or_default();
+        let ret = if !is_lambda && (function_name == "_init" || function_name == "_static_init") {
+            if let Some(t) = fd.return_type {
+                let declared = self.resolve_datatype(t);
+                if !declared.unknown
+                    && (declared.kind != TypeKind::Builtin
+                        || declared.builtin_type != VariantType::Nil)
+                {
+                    let what = if function_name == "_init" {
+                        "Constructor"
+                    } else {
+                        "Static constructor"
+                    };
+                    self.push_error(format!("{what} cannot have an explicit return type."), t);
+                }
+            }
+            if function_name == "_init" {
+                // The class's instance type in Godot: not ported.
+                DataType::unknown()
+            } else {
+                DataType::builtin(VariantType::Nil, TypeSource::Undetected)
+            }
+        } else {
+            match fd.return_type {
+                Some(t) => self.resolve_datatype(t),
+                None => DataType {
+                    kind: TypeKind::Variant,
+                    ..Default::default()
+                },
+            }
         };
         self.set_dt(f, ret);
         self.current_function = prev_function;
+        self.current_class = prev_class;
         self.static_context = prev_static;
     }
 
@@ -2082,6 +2339,21 @@ impl<'a> Analyzer<'a> {
         let prev_static =
             std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
         self.resolve_suite(body);
+        let t = self.dt(f);
+        let fd = self.p.tree.function(f);
+        let is_init = fd.source_lambda.is_none()
+            && fd
+                .identifier
+                .is_some_and(|i| self.p.tree.name_of(i) == "_init");
+        if !t.unknown
+            && t.is_hard_type()
+            && (t.kind != TypeKind::Builtin || t.builtin_type != VariantType::Nil)
+            && !self.p.tree.suite(body).has_return
+            && !is_init
+            && !fd.is_abstract
+        {
+            self.push_error("Not all code paths return a value.", f);
+        }
         self.current_function = prev_function;
         self.static_context = prev_static;
     }
@@ -2186,20 +2458,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
-            Kind::Return { value, .. } => {
-                if let Some(v) = value {
-                    // `resolve_return`: a call returned from a void function is
-                    // reduced as a root expression, which allows `void` calls.
-                    let is_void_function = self.current_function.is_some_and(|f| {
-                        let t = self.dt(f);
-                        t.is_hard_type()
-                            && t.kind == TypeKind::Builtin
-                            && t.builtin_type == VariantType::Nil
-                    });
-                    let is_call = matches!(self.node(v).kind, Kind::Call { .. });
-                    self.reduce_expression(v, is_void_function && is_call);
-                }
-            }
+            Kind::Return { value, .. } => self.resolve_return(stmt, value),
             Kind::Assert { condition, message } => {
                 if let Some(c) = condition {
                     self.reduce_expression(c, false);
@@ -2231,6 +2490,87 @@ impl<'a> Analyzer<'a> {
                     self.reduce_expression(stmt, true);
                 }
             }
+        }
+    }
+
+    /// `resolve_return`.
+    fn resolve_return(&mut self, stmt: NodeId, value: Option<NodeId>) {
+        let expected = self.current_function.map(|f| self.dt(f));
+        let is_void_function = expected.as_ref().is_some_and(|t| {
+            t.is_hard_type() && t.kind == TypeKind::Builtin && t.builtin_type == VariantType::Nil
+        });
+        let void = || {
+            let mut t = DataType::builtin(VariantType::Nil, TypeSource::AnnotatedExplicit);
+            t.is_constant = true;
+            t
+        };
+        let result = match value {
+            None => void(),
+            Some(v) => {
+                let call_name = match &self.node(v).kind {
+                    Kind::Call { function_name, .. } => Some(function_name.clone()),
+                    _ => None,
+                };
+                // A call returned from a void function is reduced as a root
+                // expression, which allows `void` calls.
+                self.reduce_expression(v, is_void_function && call_name.is_some());
+                if is_void_function {
+                    let return_type = self.dt(v);
+                    match call_name {
+                        Some(called) => {
+                            if !return_type.unknown && !return_type.is_hard_type() {
+                                let function_name = self
+                                    .current_function
+                                    .and_then(|f| self.p.tree.function(f).identifier)
+                                    .map(|i| self.name(i))
+                                    .unwrap_or_else(|| "<anonymous function>".to_string());
+                                self.warn(stmt, "UNSAFE_VOID_RETURN", vec![function_name, called]);
+                            }
+                        }
+                        None => self.push_error("A void function cannot return a value.", stmt),
+                    }
+                    void()
+                } else {
+                    if let Some(e) = &expected
+                        && e.is_hard_type()
+                        && self.node(v).is_constant
+                        && Self::checkable(e)
+                    {
+                        let e = e.clone();
+                        self.update_const_expression_builtin_type(v, &e, "return");
+                    }
+                    self.dt(v)
+                }
+            }
+        };
+        let Some(expected) = expected else {
+            return;
+        };
+        if expected.is_variant()
+            || !expected.is_hard_type()
+            || expected.unknown
+            || result.unknown
+            || !Self::checkable(&expected)
+            || !Self::checkable(&result)
+        {
+            return;
+        }
+        if result.is_variant() || !result.is_hard_type() {
+            // Unsafe; only for its warning.
+            self.is_type_compatible_at(&expected, &result, true, stmt);
+        } else if !self.is_type_compatible_at(&expected, &result, true, stmt) {
+            if !self.is_type_compatible(&result, &expected, false) {
+                self.push_error(
+                    format!(
+                        "Cannot return value of type \"{result}\" because the function return type is \"{expected}\"."
+                    ),
+                    stmt,
+                );
+            }
+        } else if expected.builtin_type == VariantType::Int
+            && result.builtin_type == VariantType::Float
+        {
+            self.warn(stmt, "NARROWING_CONVERSION", vec![]);
         }
     }
 
@@ -2466,6 +2806,11 @@ impl<'a> Analyzer<'a> {
                             self.p.tree[id].is_constant = true;
                             self.p.tree[id].reduced_value = self.node(i).reduced_value.clone();
                         }
+                        // A preloaded script: a type, without a value here.
+                        Some(i)
+                            if t.is_meta_type
+                                && t.kind == TypeKind::Class
+                                && matches!(self.node(i).kind, Kind::Preload { .. }) => {}
                         _ => {
                             let mut t = t;
                             t.unknown = true;
@@ -2499,6 +2844,43 @@ impl<'a> Analyzer<'a> {
             && self.find_local(s, &name).is_some()
         {
             self.warn(id, "CONFUSABLE_LOCAL_USAGE", vec![name.clone()]);
+        }
+
+        // Inside an enum, its other values.
+        if let Some(e) = self.current_enum
+            && let Kind::Enum { values, .. } = &self.node(e).kind
+            && let Some(element) = values
+                .iter()
+                .find(|v| self.p.tree.name_of(v.identifier) == name)
+                .cloned()
+        {
+            // `current_enum` is only set while `resolve_enum` resolves it,
+            // with its class as the current class.
+            let enum_name = match &self.node(e).kind {
+                Kind::Enum {
+                    identifier: Some(i),
+                    ..
+                } => self.name(*i),
+                _ => UNNAMED_ENUM.to_string(),
+            };
+            let t = match self.current_class {
+                Some(class) => self.class_enum_type(&enum_name, class, false),
+                None => DataType::unknown(),
+            };
+            self.set_dt(id, t);
+            if element.resolved {
+                self.p.tree[id].is_constant = true;
+                self.p.tree[id].reduced_value = Variant::Int(element.value);
+            } else if (element.index as usize) < self.current_enum_index {
+                // Declared before, with a value the port can't compute.
+                self.set_dt(id, DataType::unknown());
+            } else {
+                self.push_error(
+                    "Cannot use another enum element before it was declared.",
+                    id,
+                );
+            }
+            return;
         }
 
         // Members of the current class and its bases, then outer classes.
@@ -2656,8 +3038,16 @@ impl<'a> Analyzer<'a> {
                     }
                 }
             }
+            HitKind::Member(MemberKind::EnumValue) if !t.unknown && hit.value.is_some() => {
+                self.p.tree[id].is_constant = true;
+                self.p.tree[id].reduced_value = hit.value.clone().unwrap();
+            }
+            HitKind::Member(MemberKind::Enum) if !t.unknown => {
+                // A constant Dictionary, without its value here.
+                self.enum_refs.insert(id);
+            }
             HitKind::Member(MemberKind::Enum | MemberKind::EnumValue) | HitKind::NativeConstant => {
-                // Enums aren't typed yet, but they are constants.
+                // Constants of a type the port doesn't know.
                 t = DataType::unknown();
                 t.is_constant = true;
                 self.enum_refs.insert(id);
@@ -2680,7 +3070,15 @@ impl<'a> Analyzer<'a> {
         let (Some(l), Some(r)) = (left, right) else {
             return self.set_dt(expr, DataType::unknown());
         };
-        let (lt, rt) = (self.dt(l), self.dt(r));
+        // Operators see enum values as their built-in type, `int`.
+        let as_builtin = |t: DataType| {
+            if t.kind == TypeKind::Enum && !t.is_meta_type && !t.unknown {
+                DataType::builtin(t.builtin_type, t.type_source)
+            } else {
+                t
+            }
+        };
+        let (lt, rt) = (as_builtin(self.dt(l)), as_builtin(self.dt(r)));
         // Operators on objects aren't in the engine data: not ported.
         if lt.unknown
             || rt.unknown
@@ -2970,11 +3368,15 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.set_dt(expr, op_type.clone());
+        if !assignee_is_variant && assignee_is_hard && !assigned_is_hard && !assigned_is_variant {
+            // Only for its warning.
+            self.is_type_compatible_at(&assignee_type, &op_type, true, v);
+        }
         if !assignee_is_variant
             && !(assignee_is_hard && !assigned_is_hard)
             && compatible
             && !op_type.is_variant()
-            && !self.is_type_compatible(&assignee_type, &op_type, assignee_is_hard)
+            && !self.is_type_compatible_at(&assignee_type, &op_type, assignee_is_hard, v)
             && assignee_is_hard
             && !self.is_type_compatible(&op_type, &assignee_type, false)
         {
@@ -4024,6 +4426,31 @@ impl<'a> Analyzer<'a> {
                     attr,
                 );
                 variant
+            }
+            TypeKind::Enum => {
+                if !bt.is_meta_type {
+                    return DataType::unknown();
+                }
+                match bt.enum_values.iter().find(|(n, _)| n == name) {
+                    Some((_, v)) => {
+                        let v = *v;
+                        self.p.tree[attr].is_constant = true;
+                        self.p.tree[attr].reduced_value = Variant::Int(v);
+                        self.p.tree[expr].is_constant = true;
+                        self.p.tree[expr].reduced_value = Variant::Int(v);
+                        let t = Self::type_from_metatype(&bt);
+                        self.set_dt(attr, t.clone());
+                        t
+                    }
+                    None => {
+                        let shown = Self::type_from_metatype(&bt);
+                        self.push_error(
+                            format!("Cannot find member \"{name}\" in base \"{shown}\"."),
+                            attr,
+                        );
+                        variant
+                    }
+                }
             }
             TypeKind::Native | TypeKind::Class if bt.is_meta_type && name == "new" => {
                 // The constructor, as a callable.

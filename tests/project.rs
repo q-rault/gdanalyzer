@@ -296,3 +296,44 @@ fn calls_to_engine_and_utility_functions() {
     assert!(!out.contains("free"), "{out}");
     assert!(!out.contains("line 12"), "{out}");
 }
+
+#[test]
+fn script_enums_are_types() {
+    let p = project(&[
+        (
+            "res://items.gd",
+            "class_name Items\n\nenum Kind { SWORD, SHIELD = 5, BOW }\nenum { LOOSE }\n",
+        ),
+        (
+            "res://main.gd",
+            "extends Node\n\nenum Other { A, B }\n\nfunc f(kind: Items.Kind) -> Items.Kind:\n\tvar k: Items.Kind = Other.A\n\tkind = Items.Kind.BOW\n\tvar n: int = Items.Kind.SHIELD\n\tprint(k, n, Items.Kind.MISSING)\n\treturn Other.B\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Cannot assign a value of type main.gd.Other to variable \"k\" with specified type Items.Kind."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot find member \"MISSING\" in base \"Items.Kind\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot return value of type \"main.gd.Other\" because the function return type is \"Items.Kind\"."),
+        "{out}"
+    );
+    assert!(!out.contains("line 7"), "{out}");
+    assert!(!out.contains("line 8"), "{out}");
+}
+
+#[test]
+fn enum_warnings() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nenum E { A = 1, B = A + 1 }\nvar e: E\nvar f: E = 0\n\nfunc g() -> void:\n\tprint(e, f)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.contains("ENUM_VARIABLE_WITHOUT_DEFAULT"), "{out}");
+    assert!(out.contains("INT_AS_ENUM_WITHOUT_CAST"), "{out}");
+    assert!(out.contains("INT_AS_ENUM_WITHOUT_MATCH"), "{out}");
+}
