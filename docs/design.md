@@ -43,10 +43,9 @@ syntax goes in `lower.rs`.
 
 ## The lowering (`src/lower.rs`)
 
-`lower::parse(source, path)` runs `gdsyntax::parse`. A script with syntax
-errors gets gdsyntax's errors and nothing else, as Godot does not analyze a
-script that does not parse. Otherwise it builds the tree Godot's parser
-builds, and does what gdsyntax leaves out on purpose:
+`lower::parse(source, path)` runs `gdsyntax::parse`, then `lower::lower`
+builds the tree Godot's parser builds, and does what gdsyntax leaves out on
+purpose:
 
 - each block's locals, identifiers resolved to them at parse time, and
   their usage counts;
@@ -58,6 +57,9 @@ builds, and does what gdsyntax leaves out on purpose:
   `STANDALONE_TERNARY`, `RETURN_VALUE_DISCARDED`, `UNREACHABLE_CODE`,
   `UNREACHABLE_PATTERN`;
 - Godot's node extents, which the lines of warnings depend on.
+
+Scripts with syntax errors are lowered too (see below), so code being typed
+is analyzed.
 
 `src/script.rs` holds the result (`ParsedScript`: tree, errors, warnings,
 ignored lines) and the annotation rules the lowering and the analyzer share.
@@ -115,6 +117,40 @@ script stays `Send`; the syntax kind a pointer would add is there when the
 range is resolved. Nodes Godot adds span what they stand for (see
 `ast::Node::span`).
 
+### Syntax errors
+
+Godot does not analyze a script that does not parse; gdanalyzer does, as an
+editor needs. gdsyntax's recovery leaves `ERROR` nodes and nodes missing a
+part (a broken node: the innermost node around an error, and up through its
+parts, such as a parameter list to its function).
+
+- **Error nodes.** An erroneous expression becomes `Kind::Error`, a
+  gdanalyzer-only kind: an *unknown* type, holding the sub-expressions that
+  could be lowered (so their own errors are still found). A missing block is
+  an empty one, a broken or lost type an `Error` type node (not no type,
+  which would make a declaration untyped), a function with a broken
+  signature has `FunctionData::broken_signature`.
+- **Lost names.** Recovery can swallow a declaration or move code to
+  another block or class (an unexpected indent ends a block; a stray
+  parenthesis turns the rest of the file into one expression). So that the
+  analysis adds no error a syntax error caused, `Flat::mark_errors` lists
+  the names it may have lost: names in `ERROR` nodes and broken nodes, every
+  declared name, tokens left straight in a block, the words of strings in
+  broken code, keywords taken as names, names in the body of a function
+  with a broken signature. An identifier that does not resolve is an
+  `Error` if its name is lost or if it comes after the first syntax error;
+  so is an `extends` that may have lost its base. Undeclared names before
+  the first syntax error are still reported.
+- **Order.** Godot reports errors in the order of its single parse. The
+  lowering tags each of its errors with how far its walk has come
+  (`Lowerer::reached`, called after each member, statement, parameter...),
+  and `merge_errors` puts the syntax errors before that point first. A
+  scope error placed before a syntax error is reported first.
+
+It is checked by injecting garbage lines (41 kinds) into the scripts Godot
+accepts: `tests/syntax_errors.rs` runs 7,140 of them, and 35,700 were run
+during development, with no panic and no analyzer error.
+
 ### Pitfalls
 
 - Godot treats `PI`, `TAU`, `INF` and `NAN` as identifiers, not literals.
@@ -146,15 +182,16 @@ node by node (structure, extents, errors, warnings) on Godot's 543 test
 scripts, about 1,000 scripts of real projects (the gdUnit4 and GUT addons
 among them) and 6,000 randomly edited ones: identical, with no panic, except
 3 edited scripts with a scope error (a name declared twice) before a syntax
-error. Godot reports the scope error; gdanalyzer, which lowers only
-error-free trees, reports gdsyntax's syntax error. Both reject the script.
-The comparison tool (`src/bin/lowering.rs`) is in the git history, at
-3f3a67e.
+error, which gdanalyzer, lowering only error-free trees then, did not report
+first. It now does. The comparison tool is in the git history, at 3f3a67e;
+`src/bin/lowering.rs` now dumps everything the lowering builds, to compare
+before and after a change (`just lowering-dump`).
 
 ## Limits
 
-- Only error-free scripts are lowered, so code being typed is not analyzed,
-  and a scope error placed before a syntax error is not reported first.
+- In a script with syntax errors, names a syntax error may have lost and
+  undeclared names past the first syntax error are not reported, nor are
+  errors that hinge on them.
 - Script classes are known by name only (`analyzer::set_global_classes`),
   not as types; inheritance from scripts is not followed.
 - Over Godot's 543 test scripts, the whole check takes about 25 ms, of
