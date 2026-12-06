@@ -45,7 +45,7 @@ crates.io trusted publishing can only be set up for a crate that exists, so the 
 1. Run Cut release with **version** `0.1.0` (the version already in `Cargo.toml`): it tags `main` as it is. Publish release then fails at the crates.io step, as no trusted publisher is set up yet; that is expected.
 2. From the tag, with a crates.io API token (`cargo login`): `git checkout v0.1.0 && cargo publish --locked`.
 3. On crates.io, gdanalyzer → Settings → Trusted Publishing → add GitHub: owner `q-rault`, repository `gdanalyzer`, workflow `release.yml`.
-4. Re-run the failed jobs of that Publish release run: crates.io has the version now, so re-run only **Create GitHub release** (or create the release by hand from the tag).
+4. Create the GitHub release by hand: `gh release create v0.1.0 --verify-tag --generate-notes`. Re-running Publish release would fail, as crates.io already has the version.
 
 From then on, releases need no token.
 
