@@ -148,8 +148,10 @@ parts, such as a parameter list to its function).
   scope error placed before a syntax error is reported first.
 
 It is checked by injecting garbage lines (41 kinds) into the scripts Godot
-accepts: `tests/syntax_errors.rs` runs 7,140 of them, and 35,700 were run
-during development, with no panic and no analyzer error.
+accepts: `tests/syntax_errors.rs` runs 7,140 of them, with no panic and no
+analyzer error. Of 35,700 run during development, 9 give a false error: an
+`extends` that lost its base falls back to `RefCounted` until the analyzer
+reads `extends_used` with an empty `extends` as an unknown base.
 
 ### Pitfalls
 
