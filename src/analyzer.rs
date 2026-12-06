@@ -437,11 +437,12 @@ impl<'a> Analyzer<'a> {
         let prev_function = self.current_function.take();
 
         // `resolve_class_inheritance`, for native bases only.
-        let (extends, extends_path) = {
+        let (extends, extends_path, extends_used) = {
             let c = self.p.tree.class(class);
-            (c.extends.clone(), c.extends_path.clone())
+            (c.extends.clone(), c.extends_path.clone(), c.extends_used)
         };
-        let base = if !extends_path.is_empty() {
+        // `extends` without a base: a syntax error left it out.
+        let base = if !extends_path.is_empty() || extends_used && extends.is_empty() {
             Base::Unknown
         } else if extends.is_empty() {
             Base::Native("RefCounted".into())
