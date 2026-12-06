@@ -225,3 +225,74 @@ fn project_from_disk() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn calls_to_script_methods_check_arguments() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tactor.hit()\n\tactor.hit(1, 2)\n\tactor.hit(\"a\")\n\tvar left: int = actor.hit(1)\n\tprint(left)\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Too few arguments for \"hit()\" call. Expected at least 1 but received 0."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Too many arguments for \"hit()\" call. Expected at most 1 but received 2."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Invalid argument for \"hit()\" function: argument 1 should be \"int\" but is \"String\"."),
+        "{out}"
+    );
+    assert!(!out.contains("line 7"), "{out}");
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tactor.jump()\n\tjump()\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Function \"jump()\" not found in base self."),
+        "{out}"
+    );
+    // Errors hide warnings in the report: check the unsafe call alone.
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tactor.jump()\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.contains("UNSAFE_METHOD_ACCESS"), "{out}");
+}
+
+#[test]
+fn calls_to_engine_and_utility_functions() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc _ready() -> void:\n\tvar x = print(1)\n\tadd_child()\n\tvar n := 1\n\tvar v := Vector2(n, n, n)\n\tfree()\n\tprint(x, v)\n\nfunc g() -> void:\n\treturn print(2)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Cannot get return value of call to \"print()\" because it returns \"void\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Too few arguments for \"add_child()\" call."),
+        "{out}"
+    );
+    assert!(
+        out.contains("No constructor of \"Vector2\" matches the signature"),
+        "{out}"
+    );
+    // `free()` exists, and a void call may be returned from a void function.
+    assert!(!out.contains("free"), "{out}");
+    assert!(!out.contains("line 12"), "{out}");
+}

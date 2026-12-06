@@ -49,5 +49,5 @@ fn godot_tests() {
         .collect();
     assert!(panics.is_empty(), "panics: {panics:?}");
     let exact = cases.iter().filter(|c| c.exact()).count();
-    assert!(exact >= 419, "{exact}/{} exact, was 419", cases.len());
+    assert!(exact >= 432, "{exact}/{} exact, was 419", cases.len());
 }

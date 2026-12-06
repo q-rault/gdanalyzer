@@ -88,6 +88,28 @@ enum Scope {
     Unknown,
 }
 
+/// A function's signature (`get_function_signature`).
+#[derive(Clone)]
+struct Sig {
+    ret: DataType,
+    params: Vec<DataType>,
+    defaults: usize,
+    vararg: bool,
+    is_static: bool,
+    is_virtual: bool,
+    is_abstract: bool,
+    is_coroutine: bool,
+}
+
+enum SigLookup {
+    Found(Box<Sig>),
+    NotFound,
+    /// Maybe in a base the port can't follow.
+    Unknown,
+    /// An error was pushed.
+    Error,
+}
+
 /// What `reduce_identifier_from_base` finds for a name.
 #[derive(Clone)]
 enum Lookup {
@@ -1287,7 +1309,10 @@ impl<'a> Analyzer<'a> {
             _ => return DataType::unknown(),
         };
         if chain.is_empty() {
-            return DataType::unknown();
+            // `void`.
+            let mut void = DataType::builtin(VariantType::Nil, TypeSource::AnnotatedExplicit);
+            void.is_constant = true;
+            return void;
         }
         let first = chain[0];
         let name = self.name(first);
@@ -1469,33 +1494,6 @@ impl<'a> Analyzer<'a> {
         !native.is_empty()
             && self
                 .native_has(native, |i| i.enums.contains(name))
-                .is_some()
-    }
-
-    /// Whether a name may be a member of the current class's scope (its
-    /// classes, bases and outer classes), or of a base the port can't
-    /// follow.
-    fn class_member_exists(&self, name: &str) -> bool {
-        let Some(current) = self.current_class else {
-            return false;
-        };
-        for scope in self.scope_classes(ClassRef {
-            script: None,
-            id: current,
-        }) {
-            let Scope::Class(c) = scope else {
-                return true;
-            };
-            if self.class_data_of(&c).has_member(name) {
-                return true;
-            }
-        }
-        let native = self.dt(current).native_type;
-        !native.is_empty()
-            && self
-                .native_has(native, |i| {
-                    i.enums.contains(name) || i.constants.contains_key(name)
-                })
                 .is_some()
     }
 
@@ -2190,7 +2188,16 @@ impl<'a> Analyzer<'a> {
             }
             Kind::Return { value, .. } => {
                 if let Some(v) = value {
-                    self.reduce_expression(v, false);
+                    // `resolve_return`: a call returned from a void function is
+                    // reduced as a root expression, which allows `void` calls.
+                    let is_void_function = self.current_function.is_some_and(|f| {
+                        let t = self.dt(f);
+                        t.is_hard_type()
+                            && t.kind == TypeKind::Builtin
+                            && t.builtin_type == VariantType::Nil
+                    });
+                    let is_call = matches!(self.node(v).kind, Kind::Call { .. });
+                    self.reduce_expression(v, is_void_function && is_call);
                 }
             }
             Kind::Assert { condition, message } => {
@@ -2339,7 +2346,15 @@ impl<'a> Analyzer<'a> {
                 function_name,
                 is_super,
                 ..
-            } => self.reduce_call(expr, callee, arguments, function_name, is_super),
+            } => self.reduce_call(
+                expr,
+                callee,
+                arguments,
+                function_name,
+                is_super,
+                is_root,
+                false,
+            ),
             Kind::Subscript {
                 base,
                 index,
@@ -2355,7 +2370,27 @@ impl<'a> Analyzer<'a> {
             }
             Kind::Await { to_await } => {
                 if let Some(t) = to_await {
-                    self.reduce_expression(t, false);
+                    match self.node(t).kind.clone() {
+                        Kind::Call {
+                            callee,
+                            arguments,
+                            function_name,
+                            is_super,
+                            ..
+                        } if !self.node(t).reduced => {
+                            self.p.tree[t].reduced = true;
+                            self.reduce_call(
+                                t,
+                                callee,
+                                arguments,
+                                function_name,
+                                is_super,
+                                false,
+                                true,
+                            );
+                        }
+                        _ => self.reduce_expression(t, false),
+                    }
                 }
                 self.set_dt(expr, DataType::unknown());
             }
@@ -3022,6 +3057,514 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// A type named in the extension API, for an argument or a return
+    /// value (`type_from_property`): "void" is a hard `null`, "Variant" a
+    /// hard Variant, "enum::C.E" an enum, "typedarray::T" a typed array.
+    fn engine_type(&self, name: &str) -> DataType {
+        let hard = TypeSource::AnnotatedExplicit;
+        match name {
+            "void" => return DataType::builtin(VariantType::Nil, hard),
+            "Variant" => {
+                return DataType {
+                    kind: TypeKind::Variant,
+                    type_source: hard,
+                    ..Default::default()
+                };
+            }
+            _ => {}
+        }
+        if let Some(e) = name.strip_prefix("enum::") {
+            return self.engine_enum_type(e);
+        }
+        if name.starts_with("bitfield::") {
+            return DataType::builtin(VariantType::Int, hard);
+        }
+        if let Some(t) = name.strip_prefix("typedarray::") {
+            let mut r = DataType::builtin(VariantType::Array, hard);
+            let elem = self.engine_type(t);
+            if elem.unknown {
+                return DataType::unknown();
+            }
+            r.set_container_element_type(0, elem);
+            return r;
+        }
+        if let Some(kv) = name.strip_prefix("typeddictionary::") {
+            let mut r = DataType::builtin(VariantType::Dictionary, hard);
+            let mut parts = kv.splitn(2, ';');
+            for i in 0..2 {
+                let t = self.engine_type(parts.next().unwrap_or(""));
+                if t.unknown {
+                    return DataType::unknown();
+                }
+                if t.kind != TypeKind::Variant {
+                    r.set_container_element_type(i, t);
+                }
+            }
+            return r;
+        }
+        if let Some(t) = VariantType::from_name(name) {
+            return DataType::builtin(t, hard);
+        }
+        if name == "Object" || self.e.class_exists(name) {
+            return DataType::native(name, hard);
+        }
+        DataType::unknown()
+    }
+
+    /// `make_enum_type` for an enum of the engine: "Error", "Node.ProcessMode",
+    /// "Variant.Type", "Vector3.Axis".
+    fn engine_enum_type(&self, qualified: &str) -> DataType {
+        let (base, name) = match qualified.rsplit_once('.') {
+            Some((b, n)) if !self.e.global_enums.contains(qualified) => (b, n),
+            _ => ("", qualified),
+        };
+        let values = if base.is_empty() {
+            self.e.global_enum_members.get(qualified)
+        } else if let Some(c) = self.e.classes.get(base) {
+            c.enum_members.get(name)
+        } else {
+            self.e
+                .builtins
+                .get(base)
+                .and_then(|b| b.enum_members.get(name))
+        };
+        let Some(values) = values else {
+            return DataType::unknown();
+        };
+        DataType {
+            kind: TypeKind::Enum,
+            builtin_type: VariantType::Int,
+            type_source: TypeSource::AnnotatedExplicit,
+            enum_type: name.to_string(),
+            native_type: qualified.to_string(),
+            enum_values: values.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn sig_from_engine(&self, m: &crate::engine::Method, ignore_args_if_vararg: bool) -> Sig {
+        let params = if ignore_args_if_vararg && m.is_vararg {
+            Vec::new()
+        } else {
+            m.args.iter().map(|a| self.engine_type(a)).collect()
+        };
+        Sig {
+            ret: self.engine_type(&m.ret),
+            params,
+            defaults: m.defaults,
+            vararg: m.is_vararg,
+            is_static: m.is_static,
+            is_virtual: false,
+            is_abstract: false,
+            is_coroutine: false,
+        }
+    }
+
+    /// GDScript's own utility functions (`GDScriptUtilityFunctions`).
+    fn gdscript_function_sig(&self, name: &str) -> Option<Sig> {
+        let b = |t| DataType::builtin(t, TypeSource::AnnotatedExplicit);
+        let var = DataType {
+            kind: TypeKind::Variant,
+            type_source: TypeSource::AnnotatedExplicit,
+            ..Default::default()
+        };
+        use VariantType as V;
+        let (ret, params, defaults, vararg): (DataType, Vec<DataType>, usize, bool) = match name {
+            "convert" => (var.clone(), vec![var.clone(), b(V::Int)], 0, false),
+            "type_exists" => (b(V::Bool), vec![b(V::StringName)], 0, false),
+            "char" => (b(V::String), vec![b(V::Int)], 0, false),
+            "ord" => (b(V::Int), vec![b(V::String)], 0, false),
+            "range" => (b(V::Array), vec![], 0, true),
+            "load" => (
+                DataType::native("Resource", TypeSource::AnnotatedExplicit),
+                vec![b(V::String)],
+                0,
+                false,
+            ),
+            "inst_to_dict" => (
+                b(V::Dictionary),
+                vec![DataType::native("Object", TypeSource::AnnotatedExplicit)],
+                0,
+                false,
+            ),
+            "dict_to_inst" => (
+                DataType::native("Object", TypeSource::AnnotatedExplicit),
+                vec![b(V::Dictionary)],
+                0,
+                false,
+            ),
+            "Color8" => (b(V::Color), vec![b(V::Int); 4], 1, false),
+            "print_debug" => (b(V::Nil), vec![], 0, true),
+            "print_stack" => (b(V::Nil), vec![], 0, false),
+            "get_stack" => (b(V::Array), vec![], 0, false),
+            "len" => (b(V::Int), vec![var.clone()], 0, false),
+            "is_instance_of" => (b(V::Bool), vec![var.clone(), var], 0, false),
+            _ => return None,
+        };
+        Some(Sig {
+            ret,
+            params,
+            defaults,
+            vararg,
+            is_static: true,
+            is_virtual: false,
+            is_abstract: false,
+            is_coroutine: false,
+        })
+    }
+
+    /// `get_function_signature`.
+    fn get_function_signature(
+        &mut self,
+        call: NodeId,
+        is_constructor: bool,
+        base: &DataType,
+        function: &str,
+    ) -> SigLookup {
+        if base.unknown {
+            return SigLookup::Unknown;
+        }
+        match base.kind {
+            TypeKind::Builtin => {
+                let Some(info) = self.e.builtins.get(base.builtin_type.name()) else {
+                    return SigLookup::Unknown;
+                };
+                return match info.methods.get(function) {
+                    Some(m) => SigLookup::Found(Box::new(self.sig_from_engine(m, false))),
+                    None => SigLookup::NotFound,
+                };
+            }
+            TypeKind::Native | TypeKind::Class => {}
+            _ => return SigLookup::Unknown,
+        }
+        let native = base.native_type.clone();
+        if !native.is_empty() && !self.e.class_exists(&native) {
+            return SigLookup::Unknown;
+        }
+        let function_name = if is_constructor { "_init" } else { function };
+        if base.kind == TypeKind::Class {
+            let mut t = base.clone();
+            for _ in 0..64 {
+                if t.unknown {
+                    return SigLookup::Unknown;
+                }
+                if t.kind != TypeKind::Class {
+                    break;
+                }
+                let Some(c) = self.class_ref(&t) else {
+                    return SigLookup::Unknown;
+                };
+                let member = self.class_data_of(&c).get_member(function_name).cloned();
+                if let Some(m) = member {
+                    if m.kind != MemberKind::Function {
+                        self.push_error(
+                            format!("Member \"{function_name}\" is not a function."),
+                            call,
+                        );
+                        return SigLookup::Error;
+                    }
+                    if c.script.is_none() {
+                        self.resolve_function_signature(m.node);
+                    }
+                    let tree = self.tree_of(&c);
+                    let f = tree.function(m.node);
+                    let mut params = Vec::new();
+                    let mut defaults = 0;
+                    for &param in &f.parameters {
+                        let mut pt = tree[param].datatype.clone();
+                        if !pt.is_set() && !pt.unknown {
+                            pt = DataType::unknown();
+                        }
+                        params.push(pt);
+                        if matches!(&tree[param].kind, Kind::Parameter(a) if a.initializer.is_some())
+                        {
+                            defaults += 1;
+                        }
+                    }
+                    let mut ret = if is_constructor {
+                        base.clone()
+                    } else {
+                        tree[m.node].datatype.clone()
+                    };
+                    if !ret.is_set() && !ret.unknown {
+                        ret = DataType::unknown();
+                    }
+                    ret.is_meta_type = false;
+                    return SigLookup::Found(Box::new(Sig {
+                        ret,
+                        params,
+                        defaults,
+                        vararg: f.rest_parameter.is_some(),
+                        is_static: is_constructor || f.is_static,
+                        is_virtual: false,
+                        is_abstract: f.is_abstract,
+                        is_coroutine: f.is_coroutine,
+                    }));
+                }
+                t = self.class_data_of(&c).base_type.clone();
+            }
+            if base.is_meta_type
+                && !is_constructor
+                && let Some(m) = self.native_method("GDScript", function_name)
+            {
+                return SigLookup::Found(Box::new(self.sig_from_engine(&m, false)));
+            }
+            if native.is_empty() {
+                return SigLookup::Unknown;
+            }
+        }
+        if is_constructor {
+            // Native types always have a default constructor.
+            let mut ret = base.clone();
+            ret.type_source = TypeSource::AnnotatedExplicit;
+            ret.is_meta_type = false;
+            ret.is_constant = false;
+            return SigLookup::Found(Box::new(Sig {
+                ret,
+                params: Vec::new(),
+                defaults: 0,
+                vararg: false,
+                is_static: true,
+                is_virtual: false,
+                is_abstract: false,
+                is_coroutine: false,
+            }));
+        }
+        if let Some(m) = self.native_method(&native, function_name) {
+            let mut sig = self.sig_from_engine(&m, false);
+            sig.is_virtual = m.flag;
+            if self.e.singletons.contains(&native) {
+                sig.is_static = true;
+            }
+            return SigLookup::Found(Box::new(sig));
+        }
+        if function_name == "_init" {
+            // Object's virtual constructor, left out of the extension API.
+            return SigLookup::Found(Box::new(Sig {
+                ret: DataType::builtin(VariantType::Nil, TypeSource::AnnotatedExplicit),
+                params: Vec::new(),
+                defaults: 0,
+                vararg: false,
+                is_static: false,
+                is_virtual: true,
+                is_abstract: false,
+                is_coroutine: false,
+            }));
+        }
+        if function_name.starts_with('_') {
+            // Object's other virtual methods (`_notification`, `_get`...)
+            // aren't in the extension API.
+            return SigLookup::Unknown;
+        }
+        SigLookup::NotFound
+    }
+
+    /// A native class's method, walking up its parents.
+    fn native_method(&self, class: &str, name: &str) -> Option<crate::engine::Method> {
+        let owner = self.native_has(class.to_string(), |i| i.methods.contains_key(name))?;
+        Some(self.e.classes[&owner].methods[name].clone())
+    }
+
+    /// `validate_call_arg`.
+    fn validate_call_arg(
+        &mut self,
+        call: NodeId,
+        function_name: &str,
+        sig: &Sig,
+        arguments: &[NodeId],
+    ) {
+        let required = sig.params.len().saturating_sub(sig.defaults);
+        if arguments.len() < required {
+            self.push_error(
+                format!(
+                    "Too few arguments for \"{function_name}()\" call. Expected at least {required} but received {}.",
+                    arguments.len()
+                ),
+                call,
+            );
+        }
+        if !sig.vararg && arguments.len() > sig.params.len() {
+            self.push_error(
+                format!(
+                    "Too many arguments for \"{function_name}()\" call. Expected at most {} but received {}.",
+                    sig.params.len(),
+                    arguments.len()
+                ),
+                arguments[sig.params.len()],
+            );
+        }
+        for (i, (&arg, par)) in arguments.iter().zip(sig.params.iter()).enumerate() {
+            if par.unknown || !Self::checkable(par) {
+                continue;
+            }
+            if par.is_hard_type() && self.node(arg).is_constant {
+                self.update_const_expression_builtin_type(arg, par, "pass");
+            }
+            let at = self.dt(arg);
+            if at.unknown || !Self::checkable(&at) {
+                continue;
+            }
+            if at.is_variant() || !at.is_hard_type() {
+                if !(par.is_hard_type() && par.is_variant()) {
+                    self.warn(
+                        arg,
+                        "UNSAFE_CALL_ARGUMENT",
+                        vec![
+                            (i + 1).to_string(),
+                            "function".into(),
+                            function_name.to_string(),
+                            par.to_string(),
+                            at.to_string_strict(),
+                        ],
+                    );
+                }
+            } else if par.is_hard_type() && !self.is_type_compatible(par, &at, true) {
+                if !self.is_type_compatible(&at, par, false) {
+                    self.push_error(
+                        format!(
+                            "Invalid argument for \"{function_name}()\" function: argument {} should be \"{par}\" but is \"{at}\".",
+                            i + 1
+                        ),
+                        arg,
+                    );
+                } else {
+                    self.warn(
+                        arg,
+                        "UNSAFE_CALL_ARGUMENT",
+                        vec![
+                            (i + 1).to_string(),
+                            "function".into(),
+                            function_name.to_string(),
+                            par.to_string(),
+                            at.to_string_strict(),
+                        ],
+                    );
+                }
+            } else if par.kind == TypeKind::Builtin
+                && par.builtin_type == VariantType::Int
+                && at.kind == TypeKind::Builtin
+                && at.builtin_type == VariantType::Float
+            {
+                self.warn(arg, "NARROWING_CONVERSION", vec![function_name.to_string()]);
+            }
+        }
+    }
+
+    /// A built-in type's constructor call: `Vector2(1, 2)`.
+    fn reduce_builtin_constructor(
+        &mut self,
+        call: NodeId,
+        builtin: VariantType,
+        function_name: &str,
+        arguments: &[NodeId],
+        all_constant: bool,
+    ) -> DataType {
+        let call_type = DataType::builtin(builtin, TypeSource::AnnotatedExplicit);
+        let types: Vec<DataType> = arguments.iter().map(|a| self.dt(*a)).collect();
+        if all_constant || types.iter().any(|t| t.unknown || !Self::checkable(t)) {
+            // Godot constructs constant values while analyzing: not ported.
+            return call_type;
+        }
+        if arguments.len() == 1 {
+            let at = &types[0];
+            if at.is_hard_type() && !at.is_variant() {
+                if at.kind == TypeKind::Builtin && at.builtin_type == builtin {
+                    return call_type;
+                }
+            } else {
+                let mut convertible: Vec<&str> = crate::types::ALL_VARIANT_TYPES
+                    .iter()
+                    .filter(|(t, _)| *t != builtin && can_convert_strict(*t, builtin))
+                    .map(|(_, n)| *n)
+                    .collect();
+                // `Variant::can_convert_strict` from Nil to Object.
+                convertible.retain(|n| *n != "Nil");
+                let mut expected = function_name.to_string();
+                if convertible.len() == 1 {
+                    expected += &format!("\" or \"{}", convertible[0]);
+                } else if convertible.len() >= 2 {
+                    for t in &convertible[..convertible.len() - 1] {
+                        expected += &format!("\", \"{t}");
+                    }
+                    expected += &format!("\", or \"{}", convertible[convertible.len() - 1]);
+                }
+                self.warn(
+                    arguments[0],
+                    "UNSAFE_CALL_ARGUMENT",
+                    vec![
+                        "1".into(),
+                        "constructor".into(),
+                        function_name.to_string(),
+                        expected,
+                        "Variant".into(),
+                    ],
+                );
+                return call_type;
+            }
+        }
+        let Some(info) = self.e.builtins.get(builtin.name()) else {
+            return call_type;
+        };
+        let constructors = info.constructors.clone();
+        for ctor in &constructors {
+            if arguments.len() != ctor.len() {
+                // Built-in constructors have no default arguments.
+                continue;
+            }
+            let pars: Vec<DataType> = ctor.iter().map(|a| self.engine_type(a)).collect();
+            if pars.iter().any(|p| p.unknown) {
+                return call_type;
+            }
+            let matches = pars
+                .iter()
+                .zip(&types)
+                .all(|(p, a)| self.is_type_compatible(p, a, true));
+            if !matches {
+                continue;
+            }
+            for (i, (p, a)) in pars.iter().zip(&types).enumerate() {
+                if p.builtin_type == VariantType::Int
+                    && a.builtin_type == VariantType::Float
+                    && builtin != VariantType::Int
+                {
+                    self.warn(
+                        call,
+                        "NARROWING_CONVERSION",
+                        vec![function_name.to_string()],
+                    );
+                }
+                if self.node(arguments[i]).is_constant {
+                    self.update_const_expression_builtin_type(arguments[i], p, "pass");
+                }
+                if !(p.is_variant() && p.is_hard_type()) && (a.is_variant() || !a.is_hard_type()) {
+                    self.warn(
+                        arguments[i],
+                        "UNSAFE_CALL_ARGUMENT",
+                        vec![
+                            (i + 1).to_string(),
+                            "constructor".into(),
+                            function_name.to_string(),
+                            p.to_string(),
+                            a.to_string_strict(),
+                        ],
+                    );
+                }
+            }
+            return call_type;
+        }
+        let signature = types
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.push_error(
+            format!("No constructor of \"{function_name}\" matches the signature \"{function_name}({signature})\"."),
+            call,
+        );
+        call_type
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn reduce_call(
         &mut self,
         expr: NodeId,
@@ -3029,9 +3572,13 @@ impl<'a> Analyzer<'a> {
         arguments: Vec<NodeId>,
         function_name: String,
         is_super: bool,
+        is_root: bool,
+        is_await: bool,
     ) {
+        let mut all_constant = true;
         for a in &arguments {
             self.reduce_expression(*a, false);
+            all_constant &= self.node(*a).is_constant;
         }
         // `emit_signal("x")`, `connect("x", ...)`: implicit uses of a signal.
         if matches!(
@@ -3042,108 +3589,364 @@ impl<'a> Analyzer<'a> {
         {
             self.count_member_usage(&s);
         }
-        let mut result = DataType::unknown();
-        match callee.map(|c| (c, self.node(c).kind.clone())) {
-            Some((
-                c,
-                Kind::Identifier {
-                    name,
-                    source: IdentifierSource::Undefined,
-                    ..
-                },
-            )) if !is_super => {
-                let member_found = self.class_member_exists(&name);
-                if !member_found {
-                    if let Some(t) = VariantType::from_name(&name) {
-                        result = DataType::builtin(t, TypeSource::AnnotatedExplicit);
-                        // `Signal(self, "my_signal")` is an implicit use of the signal.
-                        if t == VariantType::Signal
-                            && arguments.len() >= 2
-                            && matches!(self.node(arguments[0]).kind, Kind::SelfNode { .. })
-                            && let Some(s) = self
-                                .node(arguments[1])
-                                .reduced_value
-                                .as_str()
-                                .map(str::to_string)
-                        {
-                            self.count_member_usage(&s);
-                        }
-                    } else if let Some(ret) = self
-                        .e
-                        .utility_functions
-                        .get(&name)
-                        .map(|m| m.ret.as_str())
-                        .or(gdscript_function(&name))
-                    {
-                        result = self.type_from_engine(ret);
-                    }
-                }
-                if let Some(Member {
-                    kind: MemberKind::Function,
-                    node,
-                    ..
-                }) = self
-                    .current_class
-                    .and_then(|cl| self.p.tree.class(cl).get_member(&name).cloned())
+        let callee_is_identifier =
+            callee.is_some_and(|c| matches!(self.node(c).kind, Kind::Identifier { .. }));
+
+        if !is_super && callee_is_identifier {
+            if function_name == "Object" {
+                self.push_error(
+                    "Invalid constructor \"Object()\", use \"Object.new()\" instead.",
+                    expr,
+                );
+                return self.set_dt(expr, DataType::unknown());
+            }
+            if let Some(t) = VariantType::from_name(&function_name) {
+                // `Signal(self, "my_signal")` is an implicit use of the signal.
+                if t == VariantType::Signal
+                    && arguments.len() >= 2
+                    && matches!(self.node(arguments[0]).kind, Kind::SelfNode { .. })
+                    && let Some(s) = self
+                        .node(arguments[1])
+                        .reduced_value
+                        .as_str()
+                        .map(str::to_string)
                 {
-                    self.resolve_function_signature(node);
-                    let t = self.dt(node);
-                    let hard_builtin = t.kind == TypeKind::Builtin
-                        && t.builtin_type != VariantType::Nil
-                        && t.is_hard_type();
-                    let hard_variant = t.kind == TypeKind::Variant && t.is_hard_type();
-                    if !t.unknown && (hard_builtin || t.kind == TypeKind::Native || hard_variant) {
-                        result = t;
-                    }
-                    // `validate_call_arg`: only the narrowing warning so far.
-                    let params = self.p.tree.function(node).parameters.clone();
-                    for (param, arg) in params.iter().zip(arguments.iter()) {
-                        let (pt, at) = (self.dt(*param), self.dt(*arg));
-                        if !pt.unknown
-                            && !at.unknown
-                            && pt.kind == TypeKind::Builtin
-                            && pt.builtin_type == VariantType::Int
-                            && at.kind == TypeKind::Builtin
-                            && at.builtin_type == VariantType::Float
-                        {
-                            self.warn(*arg, "NARROWING_CONVERSION", vec![name.clone()]);
-                        }
-                    }
+                    self.count_member_usage(&s);
                 }
-                let _ = c;
+                let t = self.reduce_builtin_constructor(
+                    expr,
+                    t,
+                    &function_name,
+                    &arguments,
+                    all_constant,
+                );
+                return self.set_dt(expr, t);
             }
-            Some((
-                c,
-                Kind::Subscript {
-                    base,
-                    index: Some(attr),
-                    is_attribute: true,
-                },
-            )) => {
-                if let Some(b) = base {
+            let utility = match self.gdscript_function_sig(&function_name) {
+                Some(sig) => Some((sig, true)),
+                None => self
+                    .e
+                    .utility_functions
+                    .get(&function_name)
+                    .map(|m| (self.sig_from_engine(m, true), false)),
+            };
+            if let Some((sig, is_gdscript)) = utility {
+                let is_void =
+                    sig.ret.kind == TypeKind::Builtin && sig.ret.builtin_type == VariantType::Nil;
+                if !is_root && !is_await && is_void {
+                    self.push_error(
+                        format!("Cannot get return value of call to \"{function_name}()\" because it returns \"void\"."),
+                        expr,
+                    );
+                }
+                let is_const_function = if is_gdscript {
+                    matches!(
+                        function_name.as_str(),
+                        "convert"
+                            | "type_exists"
+                            | "char"
+                            | "ord"
+                            | "Color8"
+                            | "len"
+                            | "is_instance_of"
+                    )
+                } else {
+                    true // Math functions are; the others aren't evaluated either way.
+                };
+                if !(all_constant && is_const_function) {
+                    self.validate_call_arg(expr, &function_name, &sig, &arguments);
+                }
+                let ret = if sig.ret.kind == TypeKind::Variant || is_void {
+                    sig.ret.clone()
+                } else {
+                    sig.ret
+                };
+                return self.set_dt(expr, ret);
+            }
+        }
+
+        // The base the function is looked up in.
+        let mut is_self = false;
+        let base_type = if is_super {
+            is_self = true;
+            let Some(c) = self.current_class else {
+                return self.set_dt(expr, DataType::unknown());
+            };
+            let mut b = self.p.tree.class(c).base_type.clone();
+            b.is_meta_type = false;
+            b
+        } else if callee_is_identifier {
+            is_self = true;
+            self.current_class_instance_type()
+        } else if let Some(c) = callee
+            && let Kind::Subscript {
+                base: Some(b),
+                index: Some(attr),
+                is_attribute: true,
+            } = self.node(c).kind
+        {
+            let builtin_meta = match &self.node(b).kind {
+                Kind::Identifier { name, .. } => VariantType::from_name(name),
+                _ => None,
+            };
+            let attr_name = self.name(attr);
+            self.count_member_usage(&attr_name);
+            self.set_dt(c, DataType::unknown());
+            match builtin_meta {
+                Some(t) => {
+                    self.p.tree[b].reduced = true;
+                    let mut m = DataType::builtin(t, TypeSource::AnnotatedExplicit);
+                    m.is_meta_type = true;
+                    m.is_constant = true;
+                    self.set_dt(b, m.clone());
+                    m
+                }
+                None => {
                     self.reduce_expression_ex(b, false, true);
+                    is_self = matches!(self.node(b).kind, Kind::SelfNode { .. });
+                    self.dt(b)
                 }
-                let name = self.name(attr);
-                self.count_member_usage(&name);
-                if let Some(b) = base {
-                    let bt = self.dt(b);
-                    if !bt.unknown
-                        && bt.is_hard_type()
-                        && bt.kind == TypeKind::Builtin
-                        && let Some(info) = self.e.builtins.get(bt.builtin_type.name())
-                        && let Some(m) = info.methods.get(&name)
-                    {
-                        result = self.type_from_engine(&m.ret);
-                    }
-                }
-                self.set_dt(c, DataType::unknown());
             }
-            Some((c, _)) => {
+        } else {
+            if let Some(c) = callee {
                 self.reduce_expression(c, false);
             }
-            None => {}
+            return self.set_dt(expr, DataType::unknown());
+        };
+        if base_type.unknown {
+            return self.set_dt(expr, DataType::unknown());
         }
-        self.set_dt(expr, result);
+        if base_type.is_variant() || (!base_type.is_hard_type() && !is_self) {
+            // A call on a Variant: unsafe, not checked.
+            if !is_self && !base_type.is_hard_type() && Self::is_object(&base_type) {
+                return self.set_dt(expr, DataType::unknown());
+            }
+            return self.set_dt(
+                expr,
+                DataType {
+                    kind: TypeKind::Variant,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let is_constructor =
+            (base_type.is_meta_type || callee_is_identifier) && function_name == "new";
+        if is_constructor {
+            if self.e.singletons.contains(&base_type.native_type)
+                && base_type.kind == TypeKind::Native
+            {
+                self.push_error(
+                    format!(
+                        "Cannot construct native class \"{}\" because it is an engine singleton.",
+                        base_type.native_type
+                    ),
+                    expr,
+                );
+                return self.set_dt(expr, DataType::unknown());
+            }
+            if base_type.kind == TypeKind::Class
+                && let Some(c) = self.class_ref(&base_type)
+                && self.class_data_of(&c).is_abstract
+            {
+                self.push_error(
+                    format!("Cannot construct abstract class \"{base_type}\"."),
+                    expr,
+                );
+            }
+        }
+
+        let sig =
+            match self.get_function_signature(expr, is_constructor, &base_type, &function_name) {
+                SigLookup::Found(sig) => *sig,
+                SigLookup::Unknown | SigLookup::Error => {
+                    return self.set_dt(expr, DataType::unknown());
+                }
+                SigLookup::NotFound => {
+                    self.function_not_found(
+                        expr,
+                        callee,
+                        &function_name,
+                        &base_type,
+                        is_self,
+                        is_super,
+                        callee_is_identifier,
+                    );
+                    return self.set_dt(
+                        expr,
+                        DataType {
+                            kind: TypeKind::Variant,
+                            ..Default::default()
+                        },
+                    );
+                }
+            };
+        if is_super {
+            if sig.is_virtual {
+                self.push_error(
+                    format!("Cannot call the parent class' virtual function \"{function_name}()\" because it hasn't been defined."),
+                    expr,
+                );
+            } else if sig.is_abstract {
+                self.push_error(
+                    format!("Cannot call the parent class' abstract function \"{function_name}()\" because it hasn't been defined."),
+                    expr,
+                );
+            }
+        }
+        self.validate_call_arg(expr, &function_name, &sig, &arguments);
+
+        if is_self && self.static_context && !sig.is_static {
+            let msg = match self.static_function_name() {
+                Some(f) => format!(
+                    "Cannot call non-static function \"{function_name}()\" from the static function \"{f}()\"."
+                ),
+                None => format!(
+                    "Cannot call non-static function \"{function_name}()\" from a static variable initializer."
+                ),
+            };
+            self.push_error(msg, expr);
+        } else if !is_self && base_type.is_meta_type && !sig.is_static {
+            let shown = Self::type_from_metatype(&base_type);
+            self.push_error(
+                format!(
+                    "Cannot call non-static function \"{function_name}()\" on the class \"{shown}\" directly. Make an instance instead."
+                ),
+                expr,
+            );
+        }
+        let ret = sig.ret.clone();
+        let returns_void = ret.is_hard_type()
+            && ret.kind == TypeKind::Builtin
+            && ret.builtin_type == VariantType::Nil;
+        if !is_root && !is_await && returns_void {
+            self.push_error(
+                format!("Cannot get return value of call to \"{function_name}()\" because it returns \"void\"."),
+                expr,
+            );
+        }
+        if is_root
+            && !ret.unknown
+            && ret.is_set()
+            && ret.builtin_type != VariantType::Nil
+            && !(is_super && function_name == "_init")
+        {
+            self.warn(expr, "RETURN_VALUE_DISCARDED", vec![function_name.clone()]);
+        }
+        if sig.is_static && !is_constructor && !base_type.is_meta_type && !is_self {
+            self.warn(
+                expr,
+                "STATIC_CALLED_ON_INSTANCE",
+                vec![function_name.clone(), base_type.to_string()],
+            );
+        }
+        let mut call_type = ret;
+        call_type.is_coroutine = sig.is_coroutine;
+        if sig.is_coroutine && !is_await {
+            if is_root {
+                self.warn(expr, "MISSING_AWAIT", vec![]);
+            } else {
+                self.push_error(
+                    format!("Function \"{function_name}()\" is a coroutine, so it must be called with \"await\"."),
+                    expr,
+                );
+            }
+        }
+        self.set_dt(expr, call_type);
+    }
+
+    /// The end of `reduce_call` when no function has the name: maybe it
+    /// names something else.
+    #[allow(clippy::too_many_arguments)]
+    fn function_not_found(
+        &mut self,
+        expr: NodeId,
+        callee: Option<NodeId>,
+        function_name: &str,
+        base_type: &DataType,
+        is_self: bool,
+        is_super: bool,
+        callee_is_identifier: bool,
+    ) {
+        let mut found = false;
+        if !is_super && let Some(c) = callee {
+            let callee_id = if callee_is_identifier {
+                Some(c)
+            } else {
+                match self.node(c).kind {
+                    Kind::Subscript { index, .. } => index,
+                    _ => None,
+                }
+            };
+            if let Some(at) = callee_id {
+                let callee_type = match base_type.kind {
+                    TypeKind::Class | TypeKind::Native => {
+                        match self.lookup_in_class(base_type, function_name, true) {
+                            Lookup::Found(hit) => Some(hit.datatype),
+                            Lookup::NotFound => None,
+                            Lookup::Unknown => return,
+                        }
+                    }
+                    TypeKind::Builtin if !base_type.is_meta_type => self
+                        .e
+                        .builtins
+                        .get(base_type.builtin_type.name())
+                        .and_then(|b| b.members.get(function_name))
+                        .map(|t| self.engine_type(t)),
+                    _ => return,
+                };
+                match callee_type {
+                    Some(t) if t.unknown => return,
+                    Some(t) if t.is_set() && !t.is_variant() => {
+                        found = true;
+                        if t.kind == TypeKind::Builtin && t.builtin_type == VariantType::Callable {
+                            self.push_error(
+                                format!("Name \"{function_name}\" is a Callable. You can call it with \"{function_name}.call()\" instead."),
+                                at,
+                            );
+                        } else {
+                            self.push_error(
+                                format!("Name \"{function_name}\" called as a function but is a \"{t}\"."),
+                                at,
+                            );
+                        }
+                    }
+                    _ => {
+                        if !is_self
+                            && !(base_type.is_hard_type() && base_type.kind == TypeKind::Builtin)
+                        {
+                            self.warn(
+                                expr,
+                                "UNSAFE_METHOD_ACCESS",
+                                vec![function_name.to_string(), base_type.to_string()],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !found && (is_self || (base_type.is_hard_type() && base_type.kind == TypeKind::Builtin))
+        {
+            let base_name = if is_self && !is_super {
+                "self".to_string()
+            } else {
+                base_type.to_string()
+            };
+            let at = if is_super {
+                expr
+            } else {
+                callee.unwrap_or(expr)
+            };
+            self.push_error(
+                format!("Function \"{function_name}()\" not found in base {base_name}."),
+                at,
+            );
+        } else if !found && !is_super && base_type.is_hard_type() && base_type.is_meta_type {
+            self.push_error(
+                format!("Static function \"{function_name}()\" not found in base \"{base_type}\"."),
+                expr,
+            );
+        }
     }
 
     /// The port doesn't type script objects yet, so an attribute named like

@@ -66,7 +66,13 @@ impl Case {
 pub fn run(root: &Path, filter: &str) -> Vec<Case> {
     // The test scripts are one project, as Godot's test runner sees them:
     // `res://` is `root`, and every `class_name` is a global class.
-    let project = crate::project::Project::open(root);
+    // Like Godot's runner, the `completion` and `lsp` folders declare no
+    // global classes.
+    let mut project = crate::project::Project::open(root);
+    project.remove_classes(|path| {
+        path.split('/')
+            .any(|part| part == "completion" || part == "lsp")
+    });
     crate::analyzer::set_global_classes(project.class_names());
     let mut cases = Vec::new();
     for top in ["parser", "analyzer", "runtime"] {

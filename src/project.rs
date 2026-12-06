@@ -116,6 +116,12 @@ impl Project {
         }
     }
 
+    /// Removes global classes: those whose script path `drop` accepts.
+    pub fn remove_classes(&mut self, mut drop: impl FnMut(&str) -> bool) {
+        self.classes.retain(|_, path| !drop(path));
+        self.cache.borrow_mut().clear();
+    }
+
     /// The `res://` path of the script that declares `class_name name`.
     pub fn class_path(&self, name: &str) -> Option<&str> {
         self.classes.get(name).map(String::as_str)

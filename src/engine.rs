@@ -176,6 +176,21 @@ pub fn engine() -> &'static Engine {
                 },
             );
         }
+        // `Object.free()` is bound by ClassDB but absent from the extension
+        // API.
+        if let Some(object) = classes.get_mut("Object") {
+            object.methods.insert(
+                "free".to_string(),
+                Method {
+                    ret: "void".to_string(),
+                    is_static: false,
+                    args: Vec::new(),
+                    defaults: 0,
+                    is_vararg: false,
+                    flag: false,
+                },
+            );
+        }
         let mut builtins = HashMap::new();
         for (name, b) in v["builtins"].as_object().unwrap() {
             builtins.insert(
