@@ -164,7 +164,8 @@ impl ClassData {
         self.members_indices.get(name).map(|i| &self.members[*i])
     }
     pub fn add_member(&mut self, member: Member) {
-        self.members_indices.insert(member.name.clone(), self.members.len());
+        self.members_indices
+            .insert(member.name.clone(), self.members.len());
         self.members.push(member);
     }
 }
@@ -204,7 +205,8 @@ impl SuiteData {
         self.locals_indices.contains_key(name)
     }
     pub fn add_local(&mut self, local: Local) {
-        self.locals_indices.insert(local.name.clone(), self.locals.len());
+        self.locals_indices
+            .insert(local.name.clone(), self.locals.len());
         self.locals.push(local);
     }
 }
@@ -229,45 +231,163 @@ pub struct Assignable {
 
 #[derive(Debug, Clone)]
 pub enum Kind {
-    Annotation { name: String, arguments: Vec<NodeId> },
-    Array { elements: Vec<NodeId> },
-    Assert { condition: Option<NodeId>, message: Option<NodeId> },
-    Assignment { operation: AssignOp, assignee: Option<NodeId>, assigned_value: Option<NodeId>, use_conversion_assign: bool },
-    Await { to_await: Option<NodeId> },
-    BinaryOp { operation: BinaryOp, left: Option<NodeId>, right: Option<NodeId> },
+    Annotation {
+        name: String,
+        arguments: Vec<NodeId>,
+    },
+    Array {
+        elements: Vec<NodeId>,
+    },
+    Assert {
+        condition: Option<NodeId>,
+        message: Option<NodeId>,
+    },
+    Assignment {
+        operation: AssignOp,
+        assignee: Option<NodeId>,
+        assigned_value: Option<NodeId>,
+        use_conversion_assign: bool,
+    },
+    Await {
+        to_await: Option<NodeId>,
+    },
+    BinaryOp {
+        operation: BinaryOp,
+        left: Option<NodeId>,
+        right: Option<NodeId>,
+    },
     Break,
     Breakpoint,
-    Call { callee: Option<NodeId>, arguments: Vec<NodeId>, function_name: String, is_super: bool, is_static: bool },
-    Cast { operand: Option<NodeId>, cast_type: Option<NodeId> },
+    Call {
+        callee: Option<NodeId>,
+        arguments: Vec<NodeId>,
+        function_name: String,
+        is_super: bool,
+        is_static: bool,
+    },
+    Cast {
+        operand: Option<NodeId>,
+        cast_type: Option<NodeId>,
+    },
     Class(Box<ClassData>),
     Constant(Assignable),
     Continue,
-    Dictionary { elements: Vec<(Option<NodeId>, Option<NodeId>)>, lua_style: bool },
-    Enum { identifier: Option<NodeId>, values: Vec<EnumValue> },
-    For { variable: Option<NodeId>, datatype_specifier: Option<NodeId>, list: Option<NodeId>, loop_body: Option<NodeId> },
+    Dictionary {
+        elements: Vec<(Option<NodeId>, Option<NodeId>)>,
+        lua_style: bool,
+    },
+    Enum {
+        identifier: Option<NodeId>,
+        values: Vec<EnumValue>,
+    },
+    For {
+        variable: Option<NodeId>,
+        datatype_specifier: Option<NodeId>,
+        list: Option<NodeId>,
+        loop_body: Option<NodeId>,
+    },
     Function(Box<FunctionData>),
-    GetNode { full_path: String, use_dollar: bool },
-    Identifier { name: String, source: IdentifierSource, source_node: Option<NodeId>, suite: Option<NodeId>, source_function: Option<NodeId>, usages: i32 },
-    If { condition: Option<NodeId>, true_block: Option<NodeId>, false_block: Option<NodeId> },
-    Lambda { function: NodeId, parent_function: Option<NodeId>, parent_lambda: Option<NodeId>, captures: Vec<NodeId>, use_self: bool },
-    Literal { value: Variant },
-    Match { test: Option<NodeId>, branches: Vec<NodeId> },
-    MatchBranch { patterns: Vec<NodeId>, block: Option<NodeId>, has_wildcard: bool, guard_body: Option<NodeId> },
+    GetNode {
+        full_path: String,
+        use_dollar: bool,
+    },
+    Identifier {
+        name: String,
+        source: IdentifierSource,
+        source_node: Option<NodeId>,
+        suite: Option<NodeId>,
+        source_function: Option<NodeId>,
+        usages: i32,
+    },
+    If {
+        condition: Option<NodeId>,
+        true_block: Option<NodeId>,
+        false_block: Option<NodeId>,
+    },
+    Lambda {
+        function: NodeId,
+        parent_function: Option<NodeId>,
+        parent_lambda: Option<NodeId>,
+        captures: Vec<NodeId>,
+        use_self: bool,
+    },
+    Literal {
+        value: Variant,
+    },
+    Match {
+        test: Option<NodeId>,
+        branches: Vec<NodeId>,
+    },
+    MatchBranch {
+        patterns: Vec<NodeId>,
+        block: Option<NodeId>,
+        has_wildcard: bool,
+        guard_body: Option<NodeId>,
+    },
     Parameter(Assignable),
     Pass,
-    Pattern { kind: PatternKind, node: Option<NodeId>, array: Vec<NodeId>, dictionary: Vec<(Option<NodeId>, Option<NodeId>)>, binds: Vec<(String, NodeId)> },
-    Preload { path: Option<NodeId>, resolved_path: String },
-    Return { value: Option<NodeId>, void_return: bool },
-    SelfNode { current_class: Option<NodeId> },
-    Signal { identifier: NodeId, parameters: Vec<NodeId>, parameters_indices: HashMap<String, usize>, usages: i32 },
-    Subscript { base: Option<NodeId>, index: Option<NodeId>, is_attribute: bool },
+    Pattern {
+        kind: PatternKind,
+        node: Option<NodeId>,
+        array: Vec<NodeId>,
+        dictionary: Vec<(Option<NodeId>, Option<NodeId>)>,
+        binds: Vec<(String, NodeId)>,
+    },
+    Preload {
+        path: Option<NodeId>,
+        resolved_path: String,
+    },
+    Return {
+        value: Option<NodeId>,
+        void_return: bool,
+    },
+    SelfNode {
+        current_class: Option<NodeId>,
+    },
+    Signal {
+        identifier: NodeId,
+        parameters: Vec<NodeId>,
+        parameters_indices: HashMap<String, usize>,
+        usages: i32,
+    },
+    Subscript {
+        base: Option<NodeId>,
+        index: Option<NodeId>,
+        is_attribute: bool,
+    },
     Suite(Box<SuiteData>),
-    TernaryOp { condition: Option<NodeId>, true_expr: Option<NodeId>, false_expr: Option<NodeId> },
-    Type { type_chain: Vec<NodeId>, container_types: Vec<NodeId> },
-    TypeTest { operand: Option<NodeId>, test_type: Option<NodeId> },
-    UnaryOp { operation: UnaryOp, operand: Option<NodeId> },
-    Variable { a: Assignable, property: PropertyStyle, setter: Option<NodeId>, getter: Option<NodeId>, setter_parameter: Option<NodeId>, exported: bool, onready: bool, assignments: i32, is_static: bool },
-    While { condition: Option<NodeId>, loop_body: Option<NodeId> },
+    TernaryOp {
+        condition: Option<NodeId>,
+        true_expr: Option<NodeId>,
+        false_expr: Option<NodeId>,
+    },
+    Type {
+        type_chain: Vec<NodeId>,
+        container_types: Vec<NodeId>,
+    },
+    TypeTest {
+        operand: Option<NodeId>,
+        test_type: Option<NodeId>,
+    },
+    UnaryOp {
+        operation: UnaryOp,
+        operand: Option<NodeId>,
+    },
+    Variable {
+        a: Assignable,
+        property: PropertyStyle,
+        setter: Option<NodeId>,
+        getter: Option<NodeId>,
+        setter_parameter: Option<NodeId>,
+        exported: bool,
+        onready: bool,
+        assignments: i32,
+        is_static: bool,
+    },
+    While {
+        condition: Option<NodeId>,
+        loop_body: Option<NodeId>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +511,9 @@ impl Tree {
         }
     }
     pub fn name_of(&self, identifier: NodeId) -> String {
-        self[identifier].identifier_name().unwrap_or_default().to_string()
+        self[identifier]
+            .identifier_name()
+            .unwrap_or_default()
+            .to_string()
     }
 }

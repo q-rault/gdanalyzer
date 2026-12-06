@@ -61,7 +61,10 @@ impl Variant {
     /// StringName with the same text are the same key.
     pub fn same_key(&self, other: &Variant) -> bool {
         match (self, other) {
-            (Variant::String(a) | Variant::StringName(a), Variant::String(b) | Variant::StringName(b)) => a == b,
+            (
+                Variant::String(a) | Variant::StringName(a),
+                Variant::String(b) | Variant::StringName(b),
+            ) => a == b,
             (Variant::Float(a), Variant::Float(b)) => a.to_bits() == b.to_bits() || a == b,
             _ => self == other,
         }

@@ -34,7 +34,12 @@ pub fn check_like_godot_tests(source: &str, path: &str) -> String {
     }
     let mut out = String::from("GDTEST_OK\n");
     for w in &parser.warnings {
-        out += &format!("~~ WARNING at line {}: ({}) {}\n", w.start_line, w.code, warning::message(w.code, &w.symbols));
+        out += &format!(
+            "~~ WARNING at line {}: ({}) {}\n",
+            w.start_line,
+            w.code,
+            warning::message(w.code, &w.symbols)
+        );
     }
     out
 }

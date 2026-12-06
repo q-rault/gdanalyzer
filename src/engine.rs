@@ -47,7 +47,11 @@ pub fn engine() -> &'static Engine {
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
         let methods = |m: &Value| -> HashMap<String, (String, bool)> {
             m.as_object()
-                .map(|o| o.iter().map(|(k, v)| (k.clone(), (s(&v[0]), v[1].as_bool().unwrap_or(false)))).collect())
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| (k.clone(), (s(&v[0]), v[1].as_bool().unwrap_or(false))))
+                        .collect()
+                })
                 .unwrap_or_default()
         };
         let names = |m: &Value| -> HashSet<String> {
@@ -58,7 +62,9 @@ pub fn engine() -> &'static Engine {
             }
         };
         let strmap = |m: &Value| -> HashMap<String, String> {
-            m.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), s(v))).collect()).unwrap_or_default()
+            m.as_object()
+                .map(|o| o.iter().map(|(k, v)| (k.clone(), s(v))).collect())
+                .unwrap_or_default()
         };
         let mut operators = HashMap::new();
         for op in v["operators"].as_array().unwrap() {
@@ -76,12 +82,20 @@ pub fn engine() -> &'static Engine {
                     signals: names(&c["signals"]),
                     constants: c["constants"]
                         .as_object()
-                        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0))).collect())
+                        .map(|o| {
+                            o.iter()
+                                .map(|(k, v)| (k.clone(), v.as_i64().unwrap_or(0)))
+                                .collect()
+                        })
                         .unwrap_or_default(),
                     enums: names(&c["enums"]),
                     enum_values: c["enums"]
                         .as_object()
-                        .map(|o| o.values().flat_map(|v| v.as_object().unwrap().keys().cloned()).collect())
+                        .map(|o| {
+                            o.values()
+                                .flat_map(|v| v.as_object().unwrap().keys().cloned())
+                                .collect()
+                        })
                         .unwrap_or_default(),
                 },
             );
@@ -140,6 +154,9 @@ impl Engine {
     /// not defined for these types.
     pub fn operator_return(&self, op: &str, left: &str, right: &str) -> Option<&str> {
         let k = |r: &str| (left.to_string(), op.to_string(), r.to_string());
-        self.operators.get(&k(right)).or_else(|| self.operators.get(&k("Variant"))).map(|s| s.as_str())
+        self.operators
+            .get(&k(right))
+            .or_else(|| self.operators.get(&k("Variant")))
+            .map(|s| s.as_str())
     }
 }

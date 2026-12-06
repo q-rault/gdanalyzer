@@ -152,25 +152,45 @@ impl ParsedScript {
 
     pub fn push_error_at(&mut self, message: impl Into<String>, origin: NodeId) {
         let n = &self.tree[origin];
-        self.errors.push(ParserError { message: message.into(), start_line: n.start_line, start_column: n.start_column });
+        self.errors.push(ParserError {
+            message: message.into(),
+            start_line: n.start_line,
+            start_column: n.start_column,
+        });
     }
 
     pub fn push_warning(&mut self, source: NodeId, code: &'static str, symbols: Vec<String>) {
         let line = self.tree[source].start_line;
-        self.pending_warnings.push(Warning { code, symbols, start_line: line });
+        self.pending_warnings.push(Warning {
+            code,
+            symbols,
+            start_line: line,
+        });
     }
 
     /// `apply_pending_warnings()`: drops ignored warnings, sorts the others by line.
     pub fn apply_pending_warnings(&mut self) {
         for w in std::mem::take(&mut self.pending_warnings) {
             let key = w.code.to_string();
-            if self.warning_ignored_lines.get(&key).is_some_and(|l| l.contains(&w.start_line)) {
+            if self
+                .warning_ignored_lines
+                .get(&key)
+                .is_some_and(|l| l.contains(&w.start_line))
+            {
                 continue;
             }
-            if self.warning_ignore_start_lines.get(&key).is_some_and(|l| *l <= w.start_line) {
+            if self
+                .warning_ignore_start_lines
+                .get(&key)
+                .is_some_and(|l| *l <= w.start_line)
+            {
                 continue;
             }
-            let at = self.warnings.iter().position(|x| x.start_line > w.start_line).unwrap_or(self.warnings.len());
+            let at = self
+                .warnings
+                .iter()
+                .position(|x| x.start_line > w.start_line)
+                .unwrap_or(self.warnings.len());
             self.warnings.insert(at, w);
         }
     }
@@ -206,7 +226,12 @@ impl ParsedScript {
                 self.warning_ignore_start_lines.insert(code, line);
             } else {
                 let Some(start) = self.warning_ignore_start_lines.remove(&code) else {
-                    self.push_error_at(format!("Warning \"{code}\" is not being ignored by \"@warning_ignore_start\"."), annotation);
+                    self.push_error_at(
+                        format!(
+                            "Warning \"{code}\" is not being ignored by \"@warning_ignore_start\"."
+                        ),
+                        annotation,
+                    );
                     continue;
                 };
                 let set = self.warning_ignored_lines.entry(code).or_default();
@@ -223,9 +248,14 @@ impl ParsedScript {
         let t = &self.tree[target];
         let mut start = start_line;
         let mut end_line = match &t.kind {
-            Kind::Variable { a, .. } => a.initializer.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
+            Kind::Variable { a, .. } => a
+                .initializer
+                .map(|i| self.tree[i].end_line)
+                .unwrap_or(t.start_line),
             Kind::For { list, .. } => list.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
-            Kind::If { condition, .. } | Kind::While { condition, .. } => condition.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
+            Kind::If { condition, .. } | Kind::While { condition, .. } => condition
+                .map(|i| self.tree[i].end_line)
+                .unwrap_or(t.start_line),
             Kind::Match { test, .. } => test.map(|i| self.tree[i].end_line).unwrap_or(t.start_line),
             Kind::Class(_) => {
                 let mut e = t.start_line;
@@ -279,7 +309,14 @@ impl ParsedScript {
     }
 
     pub(crate) fn new_assignable(identifier: NodeId) -> Assignable {
-        Assignable { identifier, initializer: None, datatype_specifier: None, infer_datatype: false, use_conversion_assign: false, usages: 0 }
+        Assignable {
+            identifier,
+            initializer: None,
+            datatype_specifier: None,
+            infer_datatype: false,
+            use_conversion_assign: false,
+            usages: 0,
+        }
     }
 
     /// What the parser itself checks when it applies an annotation.
@@ -297,12 +334,19 @@ impl ParsedScript {
             "@icon" => {
                 if self.has_icon {
                     self.push_error_at("\"@icon\" annotation can only be used once.", annotation);
-                } else if self.string_arguments(annotation).first().is_some_and(|p| p.is_empty()) {
+                } else if self
+                    .string_arguments(annotation)
+                    .first()
+                    .is_some_and(|p| p.is_empty())
+                {
                     let arg = match &self.tree[annotation].kind {
                         Kind::Annotation { arguments, .. } => arguments[0],
                         _ => annotation,
                     };
-                    self.push_error_at("\"@icon\" annotation argument must contain the path to the icon.", arg);
+                    self.push_error_at(
+                        "\"@icon\" annotation argument must contain the path to the icon.",
+                        arg,
+                    );
                 } else {
                     self.has_icon = true;
                 }
@@ -310,7 +354,10 @@ impl ParsedScript {
             "@static_unload" => {
                 let head = self.head();
                 if self.tree.class(head).annotated_static_unload {
-                    self.push_error_at("\"@static_unload\" annotation can only be used once per script.", annotation);
+                    self.push_error_at(
+                        "\"@static_unload\" annotation can only be used once per script.",
+                        annotation,
+                    );
                 }
                 self.tree.class_mut(head).annotated_static_unload = true;
             }
@@ -319,7 +366,10 @@ impl ParsedScript {
                     match &mut self.tree[target].kind {
                         Kind::Class(c) => {
                             if c.is_abstract {
-                                self.push_error_at("\"@abstract\" annotation can only be used once per class.", annotation);
+                                self.push_error_at(
+                                    "\"@abstract\" annotation can only be used once per class.",
+                                    annotation,
+                                );
                             } else {
                                 c.is_abstract = true;
                             }
@@ -328,7 +378,10 @@ impl ParsedScript {
                             if f.is_static {
                                 self.push_error_at("\"@abstract\" annotation cannot be applied to static functions.", annotation);
                             } else if f.is_abstract {
-                                self.push_error_at("\"@abstract\" annotation can only be used once per function.", annotation);
+                                self.push_error_at(
+                                    "\"@abstract\" annotation can only be used once per function.",
+                                    annotation,
+                                );
                             } else {
                                 f.is_abstract = true;
                             }

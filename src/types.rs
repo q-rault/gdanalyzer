@@ -90,13 +90,20 @@ pub const ALL_VARIANT_TYPES: &[(VariantType, &str)] = &[
 
 impl VariantType {
     pub fn name(self) -> &'static str {
-        ALL_VARIANT_TYPES.iter().find(|(t, _)| *t == self).map(|(_, n)| *n).unwrap_or("Nil")
+        ALL_VARIANT_TYPES
+            .iter()
+            .find(|(t, _)| *t == self)
+            .map(|(_, n)| *n)
+            .unwrap_or("Nil")
     }
 
     /// `GDScriptParser::get_builtin_type`: the type a name stands for, except
     /// Object, which is a native class there.
     pub fn from_name(name: &str) -> Option<VariantType> {
-        ALL_VARIANT_TYPES.iter().find(|(t, n)| *n == name && *t != VariantType::Object).map(|(t, _)| *t)
+        ALL_VARIANT_TYPES
+            .iter()
+            .find(|(t, n)| *n == name && *t != VariantType::Object)
+            .map(|(t, _)| *t)
     }
 }
 
@@ -158,30 +165,55 @@ impl DataType {
         self.type_source == TypeSource::Undetected
     }
     pub fn is_variant(&self) -> bool {
-        matches!(self.kind, TypeKind::Variant | TypeKind::Resolving | TypeKind::Unresolved)
+        matches!(
+            self.kind,
+            TypeKind::Variant | TypeKind::Resolving | TypeKind::Unresolved
+        )
     }
     pub fn is_hard_type(&self) -> bool {
         self.type_source > TypeSource::Inferred
     }
 
     pub fn unknown() -> DataType {
-        DataType { kind: TypeKind::Variant, unknown: true, ..Default::default() }
+        DataType {
+            kind: TypeKind::Variant,
+            unknown: true,
+            ..Default::default()
+        }
     }
 
     pub fn variant() -> DataType {
-        DataType { kind: TypeKind::Variant, type_source: TypeSource::Inferred, ..Default::default() }
+        DataType {
+            kind: TypeKind::Variant,
+            type_source: TypeSource::Inferred,
+            ..Default::default()
+        }
     }
 
     pub fn builtin(t: VariantType, source: TypeSource) -> DataType {
-        DataType { kind: TypeKind::Builtin, builtin_type: t, type_source: source, ..Default::default() }
+        DataType {
+            kind: TypeKind::Builtin,
+            builtin_type: t,
+            type_source: source,
+            ..Default::default()
+        }
     }
 
     pub fn native(name: &str, source: TypeSource) -> DataType {
-        DataType { kind: TypeKind::Native, builtin_type: VariantType::Object, native_type: name.to_string(), type_source: source, ..Default::default() }
+        DataType {
+            kind: TypeKind::Native,
+            builtin_type: VariantType::Object,
+            native_type: name.to_string(),
+            type_source: source,
+            ..Default::default()
+        }
     }
 
     pub fn get_container_element_type_or_variant(&self, i: usize) -> DataType {
-        self.container_element_types.get(i).cloned().unwrap_or_else(DataType::variant)
+        self.container_element_types
+            .get(i)
+            .cloned()
+            .unwrap_or_else(DataType::variant)
     }
 
     pub fn has_container_element_type(&self, i: usize) -> bool {
@@ -203,10 +235,14 @@ impl DataType {
                 if self.builtin_type == VariantType::Nil {
                     return "null".into();
                 }
-                if self.builtin_type == VariantType::Array && !self.container_element_types.is_empty() {
+                if self.builtin_type == VariantType::Array
+                    && !self.container_element_types.is_empty()
+                {
                     return format!("Array[{}]", self.container_element_types[0].to_string());
                 }
-                if self.builtin_type == VariantType::Dictionary && !self.container_element_types.is_empty() {
+                if self.builtin_type == VariantType::Dictionary
+                    && !self.container_element_types.is_empty()
+                {
                     return format!(
                         "Dictionary[{}, {}]",
                         self.get_container_element_type_or_variant(0).to_string(),
@@ -239,20 +275,34 @@ impl DataType {
             TypeKind::Enum => {
                 // native_type contains either the native class defining the enum
                 // or the fully qualified class name of the script defining the enum
-                let base = self.native_type.rsplit('/').next().unwrap_or("").to_string();
-                if self.is_meta_type { format!("{}.{}", base, self.enum_type) } else { format!("{}.{}", base, self.enum_type) }
+                let base = self
+                    .native_type
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                if self.is_meta_type {
+                    format!("{}.{}", base, self.enum_type)
+                } else {
+                    format!("{}.{}", base, self.enum_type)
+                }
             }
             TypeKind::Resolving | TypeKind::Unresolved => "<unresolved type>".into(),
         }
     }
 
     pub fn to_string_strict(&self) -> String {
-        if self.is_hard_type() { self.to_string() } else { "Variant".into() }
+        if self.is_hard_type() {
+            self.to_string()
+        } else {
+            "Variant".into()
+        }
     }
 
     /// `DataType::operator==`.
     pub fn same_as(&self, other: &DataType) -> bool {
-        if self.type_source == TypeSource::Undetected || other.type_source == TypeSource::Undetected {
+        if self.type_source == TypeSource::Undetected || other.type_source == TypeSource::Undetected
+        {
             return true;
         }
         if self.type_source == TypeSource::Inferred || other.type_source == TypeSource::Inferred {
@@ -266,7 +316,9 @@ impl DataType {
             TypeKind::Builtin => self.builtin_type == other.builtin_type,
             TypeKind::Native | TypeKind::Enum => self.native_type == other.native_type,
             TypeKind::Script => self.script_path == other.script_path,
-            TypeKind::Class => self.class_type == other.class_type || self.class_fqcn == other.class_fqcn,
+            TypeKind::Class => {
+                self.class_type == other.class_type || self.class_fqcn == other.class_fqcn
+            }
             _ => false,
         }
     }

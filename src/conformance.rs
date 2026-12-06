@@ -55,7 +55,10 @@ impl Case {
     }
 
     pub fn category(&self) -> String {
-        self.path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+        self.path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
     }
 }
 
@@ -81,11 +84,19 @@ pub fn run(root: &Path, filter: &str) -> Vec<Case> {
                 continue;
             }
             let out_path = path.trim_end_matches(".gd").to_string() + ".out";
-            let Ok(out) = std::fs::read_to_string(&out_path) else { continue };
+            let Ok(out) = std::fs::read_to_string(&out_path) else {
+                continue;
+            };
             let source = std::fs::read_to_string(&path).unwrap();
-            let actual = std::panic::catch_unwind(|| crate::check_like_godot_tests(&source, "res://test.gd"))
-                .unwrap_or_else(|_| "PANIC\n".into());
-            cases.push(Case { path: entry.strip_prefix(root).unwrap().to_path_buf(), expected: expected_of(&out), actual });
+            let actual = std::panic::catch_unwind(|| {
+                crate::check_like_godot_tests(&source, "res://test.gd")
+            })
+            .unwrap_or_else(|_| "PANIC\n".into());
+            cases.push(Case {
+                path: entry.strip_prefix(root).unwrap().to_path_buf(),
+                expected: expected_of(&out),
+                actual,
+            });
         }
     }
     cases

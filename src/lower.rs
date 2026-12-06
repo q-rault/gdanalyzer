@@ -19,8 +19,8 @@
 
 use crate::ast::*;
 use crate::script::{
-    annotation_applies_to, capitalize, local_kind_name, member_type_name, ParsedScript, ParserError, AT_CLASS,
-    AT_SCRIPT, AT_STANDALONE,
+    AT_CLASS, AT_SCRIPT, AT_STANDALONE, ParsedScript, ParserError, annotation_applies_to,
+    capitalize, local_kind_name, member_type_name,
 };
 use crate::variant::Variant;
 use gdsyntax::SyntaxKind::{self, *};
@@ -37,12 +37,28 @@ pub fn parse(source: &str, script_path: &str) -> ParsedScript {
     let errors = syntax.errors();
     if !errors.is_empty() {
         for e in errors {
-            p.errors.push(ParserError { message: e.message, start_line: e.start.line as i32, start_column: e.start.column as i32 });
+            p.errors.push(ParserError {
+                message: e.message,
+                start_line: e.start.line as i32,
+                start_column: e.start.column as i32,
+            });
         }
         return p;
     }
-    let eof = (source.len(), source.bytes().filter(|&b| b == b'\n').count() as i32 + 2);
-    let mut l = Lowerer { p: &mut p, syntax: &syntax, eof, pending_annotations: vec![], current_class: None, current_function: None, current_suite: None, current_lambda: None };
+    let eof = (
+        source.len(),
+        source.bytes().filter(|&b| b == b'\n').count() as i32 + 2,
+    );
+    let mut l = Lowerer {
+        p: &mut p,
+        syntax: &syntax,
+        eof,
+        pending_annotations: vec![],
+        current_class: None,
+        current_function: None,
+        current_suite: None,
+        current_lambda: None,
+    };
     l.program();
     p
 }
@@ -66,7 +82,10 @@ struct Lowerer<'a> {
 // ---- Tokens of the lossless tree ----
 
 fn tokens(node: &SyntaxNode) -> impl DoubleEndedIterator<Item = SyntaxToken> + use<> {
-    node.descendants_with_tokens().filter_map(|e| e.into_token()).collect::<Vec<_>>().into_iter()
+    node.descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .collect::<Vec<_>>()
+        .into_iter()
 }
 
 /// The first token of `node` that `pred` accepts, without walking the whole
@@ -74,7 +93,9 @@ fn tokens(node: &SyntaxNode) -> impl DoubleEndedIterator<Item = SyntaxToken> + u
 /// empty block, in code with an analyzer error): then search the subtree.
 fn find_forward(node: &SyntaxNode, pred: impl Fn(&SyntaxToken) -> bool) -> Option<SyntaxToken> {
     let end = node.text_range().end();
-    let found = std::iter::successors(node.first_token(), |t| t.next_token()).take_while(|t| t.text_range().start() < end).find(|t| pred(t));
+    let found = std::iter::successors(node.first_token(), |t| t.next_token())
+        .take_while(|t| t.text_range().start() < end)
+        .find(|t| pred(t));
     found.or_else(|| tokens(node).find(|t| pred(t)))
 }
 
@@ -82,9 +103,10 @@ fn find_forward(node: &SyntaxNode, pred: impl Fn(&SyntaxToken) -> bool) -> Optio
 fn backward(node: &SyntaxNode) -> Box<dyn Iterator<Item = SyntaxToken>> {
     let range = node.text_range();
     match node.last_token() {
-        Some(t) if t.text_range().end() == range.end() => {
-            Box::new(std::iter::successors(Some(t), |t| t.prev_token()).take_while(move |t| t.text_range().end() > range.start()))
-        }
+        Some(t) if t.text_range().end() == range.end() => Box::new(
+            std::iter::successors(Some(t), |t| t.prev_token())
+                .take_while(move |t| t.text_range().end() > range.start()),
+        ),
         _ => Box::new(tokens(node).rev()),
     }
 }
@@ -99,7 +121,9 @@ fn is_code(t: &SyntaxToken) -> bool {
 }
 
 fn child_token(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
-    node.children_with_tokens().filter_map(|e| e.into_token()).find(|t| t.kind() == kind)
+    node.children_with_tokens()
+        .filter_map(|e| e.into_token())
+        .find(|t| t.kind() == kind)
 }
 
 fn has_child_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
@@ -114,7 +138,10 @@ fn name_after(node: &SyntaxNode, after: Option<SyntaxKind>) -> Option<SyntaxToke
         match e {
             gdsyntax::rowan::NodeOrToken::Token(t) if t.kind().is_trivia() => {}
             gdsyntax::rowan::NodeOrToken::Token(t) if seen => {
-                let name = matches!(t.kind(), IDENTIFIER | MATCH_KW | WHEN_KW | CONST_PI | CONST_TAU | CONST_INF | CONST_NAN);
+                let name = matches!(
+                    t.kind(),
+                    IDENTIFIER | MATCH_KW | WHEN_KW | CONST_PI | CONST_TAU | CONST_INF | CONST_NAN
+                );
                 return name.then_some(t);
             }
             gdsyntax::rowan::NodeOrToken::Token(t) if Some(t.kind()) == after => seen = true,
@@ -155,11 +182,21 @@ fn is_expression(kind: SyntaxKind) -> bool {
 }
 
 fn is_pattern(kind: SyntaxKind) -> bool {
-    matches!(kind, BIND_PATTERN | WILDCARD_PATTERN | REST_PATTERN | ARRAY_PATTERN | DICT_PATTERN | EXPR_PATTERN)
+    matches!(
+        kind,
+        BIND_PATTERN
+            | WILDCARD_PATTERN
+            | REST_PATTERN
+            | ARRAY_PATTERN
+            | DICT_PATTERN
+            | EXPR_PATTERN
+    )
 }
 
 fn expressions(node: &SyntaxNode) -> Vec<SyntaxNode> {
-    node.children().filter(|n| is_expression(n.kind())).collect()
+    node.children()
+        .filter(|n| is_expression(n.kind()))
+        .collect()
 }
 
 fn first_expression(node: &SyntaxNode) -> Option<SyntaxNode> {
@@ -172,7 +209,9 @@ fn expression_after(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
     for e in node.children_with_tokens() {
         match e {
             gdsyntax::rowan::NodeOrToken::Token(t) if t.kind() == kind => seen = true,
-            gdsyntax::rowan::NodeOrToken::Node(n) if seen && is_expression(n.kind()) => return Some(n),
+            gdsyntax::rowan::NodeOrToken::Node(n) if seen && is_expression(n.kind()) => {
+                return Some(n);
+            }
             _ => {}
         }
     }
@@ -201,7 +240,11 @@ fn number_value(text: &str, is_float: bool) -> Variant {
         Variant::Int(if negative { -v } else { v })
     } else if is_float {
         Variant::Float(number.parse::<f64>().unwrap_or_else(|_| {
-            let fixed = if number.ends_with('.') { format!("{number}0") } else { number.clone() };
+            let fixed = if number.ends_with('.') {
+                format!("{number}0")
+            } else {
+                number.clone()
+            };
             fixed.parse().unwrap_or(0.0)
         }))
     } else {
@@ -237,18 +280,29 @@ impl Lowerer<'_> {
             return (s.line as i32, s.column as i32, eof_line, 1);
         }
         let e = self.syntax.position(r.end().into());
-        (s.line as i32, s.column as i32, e.line as i32, e.column as i32)
+        (
+            s.line as i32,
+            s.column as i32,
+            e.line as i32,
+            e.column as i32,
+        )
     }
 
     fn first_ext(&self, node: &SyntaxNode) -> Ext {
-        find_forward(node, is_code).map(|t| self.ext(&t)).unwrap_or_default()
+        find_forward(node, is_code)
+            .map(|t| self.ext(&t))
+            .unwrap_or_default()
     }
 
     /// The first code token that isn't part of an annotation.
     fn first_ext_after_annotations(&self, node: &SyntaxNode) -> Ext {
         tokens(node)
             .filter(is_code)
-            .find(|t| !t.parent_ancestors().take_while(|a| a != node).any(|a| a.kind() == ANNOTATION_NODE))
+            .find(|t| {
+                !t.parent_ancestors()
+                    .take_while(|a| a != node)
+                    .any(|a| a.kind() == ANNOTATION_NODE)
+            })
             .map(|t| self.ext(&t))
             .unwrap_or_default()
     }
@@ -256,7 +310,10 @@ impl Lowerer<'_> {
     /// The last token Godot's parser advanced over inside `node`: dedents
     /// don't move extents.
     fn last_ext(&self, node: &SyntaxNode) -> Ext {
-        backward(node).find(|t| is_godot_token(t) && !matches!(t.kind(), DEDENT | INDENT)).map(|t| self.ext(&t)).unwrap_or_default()
+        backward(node)
+            .find(|t| is_godot_token(t) && !matches!(t.kind(), DEDENT | INDENT))
+            .map(|t| self.ext(&t))
+            .unwrap_or_default()
     }
 
     /// The end of a declaration or simple statement: Godot completes it
@@ -297,7 +354,11 @@ impl Lowerer<'_> {
     }
 
     fn error(&mut self, message: impl Into<String>, at: Ext) {
-        self.p.errors.push(ParserError { message: message.into(), start_line: at.0, start_column: at.1 });
+        self.p.errors.push(ParserError {
+            message: message.into(),
+            start_line: at.0,
+            start_column: at.1,
+        });
     }
 
     // ---- Scopes ----
@@ -367,7 +428,13 @@ impl Lowerer<'_> {
                 LocalKind::ForVariable => IdentifierSource::LocalIterator,
                 LocalKind::PatternBind => IdentifierSource::LocalBind,
             };
-            if let Kind::Identifier { source: s, source_node, source_function, .. } = &mut self.p.tree[id].kind {
+            if let Kind::Identifier {
+                source: s,
+                source_node,
+                source_function,
+                ..
+            } = &mut self.p.tree[id].kind
+            {
                 *s = source;
                 *source_node = Some(local.node);
                 *source_function = local.source_function;
@@ -432,7 +499,11 @@ impl Lowerer<'_> {
                 STRING_STATEMENT => {}
                 CLASS_NAME | EXTENDS => {
                     if !seen_class_or_extends {
-                        let kw = child.children_with_tokens().filter_map(|e| e.into_token()).find(is_code).unwrap();
+                        let kw = child
+                            .children_with_tokens()
+                            .filter_map(|e| e.into_token())
+                            .find(is_code)
+                            .unwrap();
                         let e = self.ext(&kw);
                         let n = &mut self.p.tree[head];
                         (n.start_line, n.start_column, n.end_line, n.end_column) = e;
@@ -483,7 +554,12 @@ impl Lowerer<'_> {
     fn add_member_group(&mut self, annotation: NodeId) {
         let c = self.class_mut();
         let name = format!("@group_{}", c.members.len());
-        c.add_member(Member { kind: MemberKind::Group, node: annotation, name, enum_value: None });
+        c.add_member(Member {
+            kind: MemberKind::Group,
+            node: annotation,
+            name,
+            enum_value: None,
+        });
     }
 
     fn extends(&mut self, node: &SyntaxNode) {
@@ -535,7 +611,10 @@ impl Lowerer<'_> {
                 ANNOTATION_NODE => {
                     let annotation = self.annotation(member);
                     let name = self.annotation_name(annotation);
-                    if name == "@export_category" || name == "@export_group" || name == "@export_subgroup" {
+                    if name == "@export_category"
+                        || name == "@export_group"
+                        || name == "@export_subgroup"
+                    {
                         self.add_member_group(annotation);
                     } else if name == "@warning_ignore_start" || name == "@warning_ignore_restore" {
                         self.p.warning_ignore_region(annotation);
@@ -583,11 +662,20 @@ impl Lowerer<'_> {
             let name = self.p.tree.name_of(identifier);
             let existing = self.class_mut().get_member(&name).map(|m| m.kind);
             if let Some(existing) = existing {
-                let message =
-                    format!("{} \"{}\" has the same name as a previously declared {}.", capitalize(member_kind), name, member_type_name(existing));
+                let message = format!(
+                    "{} \"{}\" has the same name as a previously declared {}.",
+                    capitalize(member_kind),
+                    name,
+                    member_type_name(existing)
+                );
                 self.p.push_error_at(message, identifier);
             } else {
-                self.class_mut().add_member(Member { kind, node: member, name, enum_value: None });
+                self.class_mut().add_member(Member {
+                    kind,
+                    node: member,
+                    name,
+                    enum_value: None,
+                });
             }
         }
     }
@@ -654,7 +742,11 @@ impl Lowerer<'_> {
         let end = match child_node(node, PROPERTY).filter(|_| allow_property) {
             Some(property) => {
                 let style = self.property(variable, &property);
-                if style == PropertyStyle::SetGet { self.last_ext_stmt(node) } else { self.last_ext(node) }
+                if style == PropertyStyle::SetGet {
+                    self.last_ext_stmt(node)
+                } else {
+                    self.last_ext(node)
+                }
             }
             None => self.last_ext_stmt(node),
         };
@@ -663,8 +755,15 @@ impl Lowerer<'_> {
     }
 
     fn property(&mut self, variable: NodeId, property: &SyntaxNode) -> PropertyStyle {
-        let accessors: Vec<SyntaxNode> = property.children().filter(|n| matches!(n.kind(), SETTER | GETTER)).collect();
-        let style = if accessors.first().is_some_and(|a| has_child_token(a, EQUAL)) { PropertyStyle::SetGet } else { PropertyStyle::Inline };
+        let accessors: Vec<SyntaxNode> = property
+            .children()
+            .filter(|n| matches!(n.kind(), SETTER | GETTER))
+            .collect();
+        let style = if accessors.first().is_some_and(|a| has_child_token(a, EQUAL)) {
+            PropertyStyle::SetGet
+        } else {
+            PropertyStyle::Inline
+        };
         if let Kind::Variable { property, .. } = &mut self.p.tree[variable].kind {
             *property = style;
         }
@@ -672,11 +771,21 @@ impl Lowerer<'_> {
             Kind::Variable { a, .. } => self.p.tree.name_of(a.identifier),
             _ => String::new(),
         };
-        let is_static = matches!(self.p.tree[variable].kind, Kind::Variable { is_static: true, .. });
+        let is_static = matches!(
+            self.p.tree[variable].kind,
+            Kind::Variable {
+                is_static: true,
+                ..
+            }
+        );
         for accessor in accessors {
             let is_setter = accessor.kind() == SETTER;
             if style == PropertyStyle::SetGet {
-                let name = accessor.children_with_tokens().filter_map(|e| e.into_token()).filter(|t| t.kind() == IDENTIFIER).nth(1);
+                let name = accessor
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .filter(|t| t.kind() == IDENTIFIER)
+                    .nth(1);
                 if let Some(t) = name {
                     let id = self.identifier(&t);
                     if let Kind::Variable { setter, getter, .. } = &mut self.p.tree[variable].kind {
@@ -692,7 +801,10 @@ impl Lowerer<'_> {
             let keyword = self.ext(&child_token(&accessor, IDENTIFIER).unwrap());
             let function = self.add(Kind::Function(Box::default()));
             let identifier = self.add(Kind::Identifier {
-                name: format!("@{var_name}_{}", if is_setter { "setter" } else { "getter" }),
+                name: format!(
+                    "@{var_name}_{}",
+                    if is_setter { "setter" } else { "getter" }
+                ),
                 source: IdentifierSource::Undefined,
                 source_node: None,
                 suite: None,
@@ -704,7 +816,12 @@ impl Lowerer<'_> {
             let id_ext = if is_setter {
                 keyword
             } else {
-                let colon = accessor.children_with_tokens().filter_map(|e| e.into_token()).filter(|t| t.kind() == COLON).last().unwrap();
+                let colon = accessor
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .filter(|t| t.kind() == COLON)
+                    .last()
+                    .unwrap();
                 self.ext(&colon)
             };
             self.set_ext(identifier, id_ext, id_ext);
@@ -721,7 +838,8 @@ impl Lowerer<'_> {
                 ok = false;
                 let param = accessor.descendants().find(|n| n.kind() == PARAM);
                 if let Some(pt) = param.as_ref().and_then(|p| child_token(p, IDENTIFIER)) {
-                    let parameter = self.add(Kind::Parameter(ParsedScript::new_assignable(NodeId(0))));
+                    let parameter =
+                        self.add(Kind::Parameter(ParsedScript::new_assignable(NodeId(0))));
                     let id = self.identifier(&pt);
                     let e = self.ext(&pt);
                     self.set_ext(parameter, e, e);
@@ -739,7 +857,10 @@ impl Lowerer<'_> {
                         source_function: Some(function),
                         start_line: e.0,
                     });
-                    if let Kind::Variable { setter_parameter, .. } = &mut self.p.tree[variable].kind {
+                    if let Kind::Variable {
+                        setter_parameter, ..
+                    } = &mut self.p.tree[variable].kind
+                    {
                         *setter_parameter = Some(id);
                     }
                     ok = true;
@@ -782,7 +903,11 @@ impl Lowerer<'_> {
     }
 
     fn parameter(&mut self, node: &SyntaxNode) -> NodeId {
-        let ident = node.children_with_tokens().filter_map(|e| e.into_token()).find(|t| is_code(t) && t.kind() != PERIOD_PERIOD_PERIOD).unwrap();
+        let ident = node
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|t| is_code(t) && t.kind() != PERIOD_PERIOD_PERIOD)
+            .unwrap();
         let start = self.ext(&ident);
         let identifier = self.identifier(&ident);
         let mut a = ParsedScript::new_assignable(identifier);
@@ -802,7 +927,12 @@ impl Lowerer<'_> {
     fn signal(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.ext(&child_token(node, SIGNAL_KW).unwrap());
         let identifier = self.identifier(&name_after(node, Some(SIGNAL_KW)).unwrap());
-        let signal = self.add(Kind::Signal { identifier, parameters: vec![], parameters_indices: Default::default(), usages: 0 });
+        let signal = self.add(Kind::Signal {
+            identifier,
+            parameters: vec![],
+            parameters_indices: Default::default(),
+            usages: 0,
+        });
         if let Some(list) = child_node(node, PARAM_LIST) {
             for param in list.children().filter(|n| n.kind() == PARAM) {
                 let parameter = self.parameter(&param);
@@ -813,8 +943,18 @@ impl Lowerer<'_> {
                 let dup = matches!(&self.p.tree[signal].kind, Kind::Signal { parameters_indices, .. } if parameters_indices.contains_key(&name));
                 if dup {
                     let at = self.last_ext(&param);
-                    self.error(format!("Parameter with name \"{name}\" was already declared for this signal."), (at.2, at.3 - 1, 0, 0));
-                } else if let Kind::Signal { parameters, parameters_indices, .. } = &mut self.p.tree[signal].kind {
+                    self.error(
+                        format!(
+                            "Parameter with name \"{name}\" was already declared for this signal."
+                        ),
+                        (at.2, at.3 - 1, 0, 0),
+                    );
+                } else if let Kind::Signal {
+                    parameters,
+                    parameters_indices,
+                    ..
+                } = &mut self.p.tree[signal].kind
+                {
                     parameters_indices.insert(name, parameters.len());
                     parameters.push(parameter);
                 }
@@ -827,7 +967,10 @@ impl Lowerer<'_> {
 
     fn enumeration(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.ext(&child_token(node, ENUM_KW).unwrap());
-        let enum_node = self.add(Kind::Enum { identifier: None, values: vec![] });
+        let enum_node = self.add(Kind::Enum {
+            identifier: None,
+            values: vec![],
+        });
         let named = match name_after(node, Some(ENUM_KW)) {
             Some(t) => {
                 let id = self.identifier(&t);
@@ -847,11 +990,20 @@ impl Lowerer<'_> {
             let line = at.0;
             if let Some(first) = elements.get(&name) {
                 let first = *first;
-                self.p.push_error_at(format!("Name \"{name}\" was already in this enum (at line {first})."), identifier);
+                self.p.push_error_at(
+                    format!("Name \"{name}\" was already in this enum (at line {first})."),
+                    identifier,
+                );
             } else if !named {
                 let existing = self.class_mut().get_member(&name).map(|m| m.kind);
                 if let Some(existing) = existing {
-                    self.error(format!("Name \"{name}\" is already used as a class {}.", member_type_name(existing)), at);
+                    self.error(
+                        format!(
+                            "Name \"{name}\" is already used as a class {}.",
+                            member_type_name(existing)
+                        ),
+                        at,
+                    );
                 }
             }
             elements.insert(name.clone(), line);
@@ -860,12 +1012,25 @@ impl Lowerer<'_> {
                 Kind::Enum { values, .. } => values.len() as i32,
                 _ => 0,
             };
-            let item = EnumValue { identifier, custom_value, parent_enum: Some(enum_node), index, resolved: false, value: 0, line };
+            let item = EnumValue {
+                identifier,
+                custom_value,
+                parent_enum: Some(enum_node),
+                index,
+                resolved: false,
+                value: 0,
+                line,
+            };
             if let Kind::Enum { values, .. } = &mut self.p.tree[enum_node].kind {
                 values.push(item.clone());
             }
             if !named {
-                self.class_mut().add_member(Member { kind: MemberKind::EnumValue, node: identifier, name, enum_value: Some(item) });
+                self.class_mut().add_member(Member {
+                    kind: MemberKind::EnumValue,
+                    node: identifier,
+                    name,
+                    enum_value: Some(item),
+                });
             }
         }
         let end = self.last_ext_stmt(node);
@@ -936,20 +1101,38 @@ impl Lowerer<'_> {
                     Kind::Parameter(a) => self.p.tree.name_of(a.identifier),
                     _ => unreachable!(),
                 };
-                if self.p.tree.function(function).parameters_indices.contains_key(&name) {
+                if self
+                    .p
+                    .tree
+                    .function(function)
+                    .parameters_indices
+                    .contains_key(&name)
+                {
                     let at = self.last_ext(&param);
-                    self.error(format!("Parameter with name \"{name}\" was already declared for this {ty}."), (at.2, at.3 - 1, 0, 0));
+                    self.error(
+                        format!(
+                            "Parameter with name \"{name}\" was already declared for this {ty}."
+                        ),
+                        (at.2, at.3 - 1, 0, 0),
+                    );
                 } else {
                     if is_rest {
                         self.p.tree.function_mut(function).rest_parameter = Some(parameter);
                     } else {
                         let f = self.p.tree.function_mut(function);
-                        f.parameters_indices.insert(name.clone(), f.parameters.len());
+                        f.parameters_indices
+                            .insert(name.clone(), f.parameters.len());
                         f.parameters.push(parameter);
                     }
                     let line = self.p.tree[parameter].start_line;
                     let source_function = self.current_function;
-                    self.p.tree.suite_mut(body).add_local(Local { kind: LocalKind::Parameter, node: parameter, name, source_function, start_line: line });
+                    self.p.tree.suite_mut(body).add_local(Local {
+                        kind: LocalKind::Parameter,
+                        node: parameter,
+                        name,
+                        source_function,
+                        start_line: line,
+                    });
                 }
             }
         }
@@ -958,7 +1141,10 @@ impl Lowerer<'_> {
             self.p.tree.function_mut(function).return_type = t;
         }
         let f = self.p.tree.function(function);
-        if f.source_lambda.is_none() && f.identifier.is_some_and(|i| self.p.tree.name_of(i) == "_static_init") {
+        if f.source_lambda.is_none()
+            && f.identifier
+                .is_some_and(|i| self.p.tree.name_of(i) == "_static_init")
+        {
             self.class_mut().has_static_data = true;
         }
     }
@@ -966,7 +1152,10 @@ impl Lowerer<'_> {
     fn annotation(&mut self, node: &SyntaxNode) -> NodeId {
         let t = child_token(node, ANNOTATION).unwrap();
         let start = self.ext(&t);
-        let annotation = self.add(Kind::Annotation { name: t.text().to_string(), arguments: vec![] });
+        let annotation = self.add(Kind::Annotation {
+            name: t.text().to_string(),
+            arguments: vec![],
+        });
         let mut arguments = vec![];
         if let Some(args) = child_node(node, ANNOTATION_ARGS) {
             for e in expressions(&args) {
@@ -1002,7 +1191,11 @@ impl Lowerer<'_> {
             // An empty block (`func(): pass` missing its body is an analyzer
             // error): Godot puts it on the token that follows.
             // (rowan's `next_token` stops at an empty node: look it up by offset.)
-            let mut t = self.syntax.root().token_at_offset(node.text_range().end()).right_biased();
+            let mut t = self
+                .syntax
+                .root()
+                .token_at_offset(node.text_range().end())
+                .right_biased();
             while let Some(x) = &t {
                 if is_code(x) {
                     break;
@@ -1015,7 +1208,9 @@ impl Lowerer<'_> {
         }
         self.set_ext(suite, start, end);
         for child in node.children() {
-            let Some(statement) = self.statement(&child) else { continue };
+            let Some(statement) = self.statement(&child) else {
+                continue;
+            };
             self.suite().statements.push(statement);
             let declared = match &self.p.tree[statement].kind {
                 Kind::Variable { a, .. } => Some((LocalKind::Variable, a.identifier)),
@@ -1026,15 +1221,30 @@ impl Lowerer<'_> {
                 let name = self.p.tree.name_of(identifier);
                 if let Some(local) = self.get_local(self.current_suite, &name) {
                     let what = if kind == LocalKind::Constant {
-                        if local.kind == LocalKind::Constant { "constant" } else { "variable" }
+                        if local.kind == LocalKind::Constant {
+                            "constant"
+                        } else {
+                            "variable"
+                        }
                     } else {
                         local_kind_name(local.kind)
                     };
-                    self.p.push_error_at(format!("There is already a {what} named \"{name}\" declared in this scope."), identifier);
+                    self.p.push_error_at(
+                        format!(
+                            "There is already a {what} named \"{name}\" declared in this scope."
+                        ),
+                        identifier,
+                    );
                 }
                 let line = self.p.tree[statement].start_line;
                 let source_function = self.current_function;
-                self.suite().add_local(Local { kind, node: statement, name, source_function, start_line: line });
+                self.suite().add_local(Local {
+                    kind,
+                    node: statement,
+                    name,
+                    source_function,
+                    start_line: line,
+                });
             }
         }
         self.current_suite = self.p.tree.suite(suite).parent_block;
@@ -1060,7 +1270,11 @@ impl Lowerer<'_> {
         for a in node.children().filter(|n| n.kind() == ANNOTATION_NODE) {
             annotations.push(self.annotation(&a));
         }
-        let keyword = |kind| node.children_with_tokens().filter_map(|e| e.into_token()).find(|t| t.kind() == kind);
+        let keyword = |kind| {
+            node.children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(|t| t.kind() == kind)
+        };
         let result = match node.kind() {
             PASS_STMT | BREAK_STMT | CONTINUE_STMT | BREAKPOINT_STMT => {
                 let (kind, kw) = match node.kind() {
@@ -1085,7 +1299,10 @@ impl Lowerer<'_> {
             MATCH_STMT => Some(self.match_statement(node)),
             RETURN_STMT => {
                 let start = self.ext(&keyword(RETURN_KW).unwrap());
-                let n_return = self.add(Kind::Return { value: None, void_return: false });
+                let n_return = self.add(Kind::Return {
+                    value: None,
+                    void_return: false,
+                });
                 let value = first_expression(node).map(|e| self.expression(&e));
                 if let Kind::Return { value: v, .. } = &mut self.p.tree[n_return].kind {
                     *v = value;
@@ -1097,8 +1314,13 @@ impl Lowerer<'_> {
             }
             ASSERT_STMT => {
                 let start = self.ext(&keyword(ASSERT_KW).unwrap());
-                let assert = self.add(Kind::Assert { condition: None, message: None });
-                let exprs = child_node(node, ARG_LIST).map(|a| expressions(&a)).unwrap_or_default();
+                let assert = self.add(Kind::Assert {
+                    condition: None,
+                    message: None,
+                });
+                let exprs = child_node(node, ARG_LIST)
+                    .map(|a| expressions(&a))
+                    .unwrap_or_default();
                 let condition = exprs.first().map(|e| self.expression(e));
                 let message = exprs.get(1).map(|e| self.expression(e));
                 self.p.tree[assert].kind = Kind::Assert { condition, message };
@@ -1130,7 +1352,9 @@ impl Lowerer<'_> {
             if unreachable {
                 self.suite().has_unreachable_code = true;
                 if self.current_function.is_some() {
-                    let name = self.function_name(self.current_function).unwrap_or_else(|| "<anonymous lambda>".into());
+                    let name = self
+                        .function_name(self.current_function)
+                        .unwrap_or_else(|| "<anonymous lambda>".into());
                     self.p.push_warning(r, "UNREACHABLE_CODE", vec![name]);
                 }
             }
@@ -1140,7 +1364,10 @@ impl Lowerer<'_> {
 
     fn if_statement(&mut self, node: &SyntaxNode) -> NodeId {
         let kw = child_token(node, IF_KW).unwrap();
-        let clauses: Vec<SyntaxNode> = node.children().filter(|n| matches!(n.kind(), ELIF_CLAUSE | ELSE_CLAUSE)).collect();
+        let clauses: Vec<SyntaxNode> = node
+            .children()
+            .filter(|n| matches!(n.kind(), ELIF_CLAUSE | ELSE_CLAUSE))
+            .collect();
         self.if_chain(&kw, node, &clauses)
     }
 
@@ -1148,7 +1375,11 @@ impl Lowerer<'_> {
     /// in the `else` block of the one before.
     fn if_chain(&mut self, kw: &SyntaxToken, node: &SyntaxNode, rest: &[SyntaxNode]) -> NodeId {
         let start = self.ext(kw);
-        let n_if = self.add(Kind::If { condition: None, true_block: None, false_block: None });
+        let n_if = self.add(Kind::If {
+            condition: None,
+            true_block: None,
+            false_block: None,
+        });
         let condition = first_expression(node).map(|e| self.expression(&e));
         let true_block = self.block(&child_node(node, SUITE).unwrap(), None, false);
         self.p.tree.suite_mut(true_block).parent_if = Some(n_if);
@@ -1178,7 +1409,11 @@ impl Lowerer<'_> {
                 false_block = Some(self.block(&child_node(next, SUITE).unwrap(), None, false));
             }
         }
-        self.p.tree[n_if].kind = Kind::If { condition, true_block: Some(true_block), false_block };
+        self.p.tree[n_if].kind = Kind::If {
+            condition,
+            true_block: Some(true_block),
+            false_block,
+        };
         let end = self.last_ext(rest.last().unwrap_or(node));
         self.set_ext(n_if, start, end);
         if let Some(fb) = false_block {
@@ -1194,7 +1429,12 @@ impl Lowerer<'_> {
 
     fn for_statement(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.ext(&child_token(node, FOR_KW).unwrap());
-        let n_for = self.add(Kind::For { variable: None, datatype_specifier: None, list: None, loop_body: None });
+        let n_for = self.add(Kind::For {
+            variable: None,
+            datatype_specifier: None,
+            list: None,
+            loop_body: None,
+        });
         let variable = name_after(node, Some(FOR_KW)).map(|t| self.identifier(&t));
         let datatype_specifier = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
         let list = expression_after(node, IN_KW).map(|e| self.expression(&e));
@@ -1202,15 +1442,33 @@ impl Lowerer<'_> {
         if let Some(v) = variable {
             let name = self.p.tree.name_of(v);
             if let Some(local) = self.get_local(self.current_suite, &name) {
-                self.p.push_error_at(format!("There is already a {} named \"{}\" declared in this scope.", local_kind_name(local.kind), name), v);
+                self.p.push_error_at(
+                    format!(
+                        "There is already a {} named \"{}\" declared in this scope.",
+                        local_kind_name(local.kind),
+                        name
+                    ),
+                    v,
+                );
             }
             let line = self.p.tree[v].start_line;
             let source_function = self.current_function;
-            self.p.tree.suite_mut(suite).add_local(Local { kind: LocalKind::ForVariable, node: v, name, source_function, start_line: line });
+            self.p.tree.suite_mut(suite).add_local(Local {
+                kind: LocalKind::ForVariable,
+                node: v,
+                name,
+                source_function,
+                start_line: line,
+            });
         }
         self.p.tree.suite_mut(suite).is_in_loop = true;
         let loop_body = self.block(&child_node(node, SUITE).unwrap(), Some(suite), false);
-        self.p.tree[n_for].kind = Kind::For { variable, datatype_specifier, list, loop_body: Some(loop_body) };
+        self.p.tree[n_for].kind = Kind::For {
+            variable,
+            datatype_specifier,
+            list,
+            loop_body: Some(loop_body),
+        };
         let end = self.last_ext(node);
         self.set_ext(n_for, start, end);
         n_for
@@ -1218,12 +1476,18 @@ impl Lowerer<'_> {
 
     fn while_statement(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.ext(&child_token(node, WHILE_KW).unwrap());
-        let n_while = self.add(Kind::While { condition: None, loop_body: None });
+        let n_while = self.add(Kind::While {
+            condition: None,
+            loop_body: None,
+        });
         let condition = first_expression(node).map(|e| self.expression(&e));
         let suite = self.add(Kind::Suite(Box::default()));
         self.p.tree.suite_mut(suite).is_in_loop = true;
         let loop_body = self.block(&child_node(node, SUITE).unwrap(), Some(suite), false);
-        self.p.tree[n_while].kind = Kind::While { condition, loop_body: Some(loop_body) };
+        self.p.tree[n_while].kind = Kind::While {
+            condition,
+            loop_body: Some(loop_body),
+        };
         let end = self.last_ext(node);
         self.set_ext(n_while, start, end);
         n_while
@@ -1231,28 +1495,44 @@ impl Lowerer<'_> {
 
     fn match_statement(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.ext(&child_token(node, MATCH_KW).unwrap());
-        let match_node = self.add(Kind::Match { test: None, branches: vec![] });
+        let match_node = self.add(Kind::Match {
+            test: None,
+            branches: vec![],
+        });
         let test = first_expression(node).map(|e| self.expression(&e));
-        self.p.tree[match_node].kind = Kind::Match { test, branches: vec![] };
+        self.p.tree[match_node].kind = Kind::Match {
+            test,
+            branches: vec![],
+        };
         let mut all_have_return = true;
         let mut have_wildcard = false;
         for branch_node in node.children().filter(|n| n.kind() == MATCH_BRANCH) {
             let mut annotations = vec![];
-            for a in branch_node.children().filter(|n| n.kind() == ANNOTATION_NODE) {
+            for a in branch_node
+                .children()
+                .filter(|n| n.kind() == ANNOTATION_NODE)
+            {
                 annotations.push(self.annotation(&a));
             }
             let branch = self.match_branch(&branch_node);
             self.p.tree[branch].annotations.append(&mut annotations);
             self.p.apply_warning_ignores(branch);
             let (patterns, has_wc, block) = match &self.p.tree[branch].kind {
-                Kind::MatchBranch { patterns, has_wildcard, block, .. } => (patterns.clone(), *has_wildcard, *block),
+                Kind::MatchBranch {
+                    patterns,
+                    has_wildcard,
+                    block,
+                    ..
+                } => (patterns.clone(), *has_wildcard, *block),
                 _ => unreachable!(),
             };
             if have_wildcard && !patterns.is_empty() {
-                self.p.push_warning(patterns[0], "UNREACHABLE_PATTERN", vec![]);
+                self.p
+                    .push_warning(patterns[0], "UNREACHABLE_PATTERN", vec![]);
             }
             have_wildcard = have_wildcard || has_wc;
-            all_have_return = all_have_return && block.is_some_and(|b| self.p.tree.suite(b).has_return);
+            all_have_return =
+                all_have_return && block.is_some_and(|b| self.p.tree.suite(b).has_return);
             if let Kind::Match { branches, .. } = &mut self.p.tree[match_node].kind {
                 branches.push(branch);
             }
@@ -1277,18 +1557,35 @@ impl Lowerer<'_> {
         for (name, id) in self.pattern_binds(p) {
             let line = self.p.tree[id].start_line;
             let sf = self.current_function;
-            self.p.tree.suite_mut(suite).add_local(Local { kind: LocalKind::PatternBind, node: id, name, source_function: sf, start_line: line });
+            self.p.tree.suite_mut(suite).add_local(Local {
+                kind: LocalKind::PatternBind,
+                node: id,
+                name,
+                source_function: sf,
+                start_line: line,
+            });
         }
     }
 
     fn match_branch(&mut self, node: &SyntaxNode) -> NodeId {
         let start = self.first_ext_after_annotations(node);
-        let branch = self.add(Kind::MatchBranch { patterns: vec![], block: None, has_wildcard: false, guard_body: None });
+        let branch = self.add(Kind::MatchBranch {
+            patterns: vec![],
+            block: None,
+            has_wildcard: false,
+            guard_body: None,
+        });
         let mut patterns = vec![];
         let mut has_wildcard = false;
         for p in node.children().filter(|n| is_pattern(n.kind())) {
             if let Some(pattern) = self.pattern(&p, None) {
-                if matches!(self.p.tree[pattern].kind, Kind::Pattern { kind: PatternKind::Bind | PatternKind::Wildcard, .. }) {
+                if matches!(
+                    self.p.tree[pattern].kind,
+                    Kind::Pattern {
+                        kind: PatternKind::Bind | PatternKind::Wildcard,
+                        ..
+                    }
+                ) {
                     has_wildcard = true;
                 }
                 patterns.push(pattern);
@@ -1306,7 +1603,10 @@ impl Lowerer<'_> {
                 self.p.tree.suite_mut(gb).statements.push(g);
             }
             self.current_suite = parent_block;
-            let (s, e) = (self.ext(&child_token(&guard, WHEN_KW).unwrap()), self.last_ext(&guard));
+            let (s, e) = (
+                self.ext(&child_token(&guard, WHEN_KW).unwrap()),
+                self.last_ext(&guard),
+            );
             self.set_ext(gb, s, e);
             has_wildcard = false;
             guard_body = Some(gb);
@@ -1314,14 +1614,25 @@ impl Lowerer<'_> {
         let suite = self.add(Kind::Suite(Box::default()));
         self.add_binds(suite, patterns.first().copied());
         let block = self.block(&child_node(node, SUITE).unwrap(), Some(suite), false);
-        self.p.tree[branch].kind = Kind::MatchBranch { patterns, block: Some(block), has_wildcard, guard_body };
+        self.p.tree[branch].kind = Kind::MatchBranch {
+            patterns,
+            block: Some(block),
+            has_wildcard,
+            guard_body,
+        };
         let end = self.last_ext(node);
         self.set_ext(branch, start, end);
         branch
     }
 
     fn new_pattern(&mut self, kind: PatternKind) -> NodeId {
-        self.add(Kind::Pattern { kind, node: None, array: vec![], dictionary: vec![], binds: vec![] })
+        self.add(Kind::Pattern {
+            kind,
+            node: None,
+            array: vec![],
+            dictionary: vec![],
+            binds: vec![],
+        })
     }
 
     fn pattern(&mut self, node: &SyntaxNode, root: Option<NodeId>) -> Option<NodeId> {
@@ -1344,12 +1655,27 @@ impl Lowerer<'_> {
                 }
                 let root_pattern = root.unwrap_or(pattern);
                 let at = self.ext(&t);
-                if root.is_some() && self.pattern_binds(root_pattern).iter().any(|(n, _)| *n == name) {
-                    self.error(format!("Bind variable name \"{name}\" was already used in this pattern."), at);
+                if root.is_some()
+                    && self
+                        .pattern_binds(root_pattern)
+                        .iter()
+                        .any(|(n, _)| *n == name)
+                {
+                    self.error(
+                        format!("Bind variable name \"{name}\" was already used in this pattern."),
+                        at,
+                    );
                     return None;
                 }
                 if let Some(local) = self.get_local(self.current_suite, &name) {
-                    self.error(format!("There's already a {} named \"{}\" in this scope.", local_kind_name(local.kind), name), at);
+                    self.error(
+                        format!(
+                            "There's already a {} named \"{}\" in this scope.",
+                            local_kind_name(local.kind),
+                            name
+                        ),
+                        at,
+                    );
                     return None;
                 }
                 if let Kind::Pattern { binds, .. } = &mut self.p.tree[root_pattern].kind {
@@ -1379,7 +1705,9 @@ impl Lowerer<'_> {
                             (None, Some(sub))
                         }
                         DICT_PATTERN_ENTRY => {
-                            if let Some(rest) = child_node(&entry, REST_PATTERN).filter(|_| first_expression(&entry).is_none()) {
+                            if let Some(rest) = child_node(&entry, REST_PATTERN)
+                                .filter(|_| first_expression(&entry).is_none())
+                            {
                                 let sub = self.new_pattern(PatternKind::Rest);
                                 let e = self.first_ext(&rest);
                                 self.set_ext(sub, e, e);
@@ -1387,7 +1715,8 @@ impl Lowerer<'_> {
                             } else {
                                 let key = first_expression(&entry).map(|e| self.expression(&e));
                                 let value = entry.children().find(|n| is_pattern(n.kind()));
-                                let value = value.and_then(|v| self.pattern(&v, Some(root.unwrap_or(pattern))));
+                                let value = value
+                                    .and_then(|v| self.pattern(&v, Some(root.unwrap_or(pattern))));
                                 (key, value)
                             }
                         }
@@ -1400,7 +1729,11 @@ impl Lowerer<'_> {
             }
             _ => {
                 let expression = self.expression(&first_expression(node).unwrap());
-                let kind = if matches!(self.p.tree[expression].kind, Kind::Literal { .. }) { PatternKind::Literal } else { PatternKind::Expression };
+                let kind = if matches!(self.p.tree[expression].kind, Kind::Literal { .. }) {
+                    PatternKind::Literal
+                } else {
+                    PatternKind::Expression
+                };
                 if let Kind::Pattern { kind: k, node, .. } = &mut self.p.tree[pattern].kind {
                     *k = kind;
                     *node = Some(expression);
@@ -1413,7 +1746,11 @@ impl Lowerer<'_> {
     // ---- Expressions ----
 
     fn expression(&mut self, node: &SyntaxNode) -> NodeId {
-        let first_token = || node.children_with_tokens().filter_map(|e| e.into_token()).find(is_code);
+        let first_token = || {
+            node.children_with_tokens()
+                .filter_map(|e| e.into_token())
+                .find(is_code)
+        };
         let (start, end) = (self.first_ext(node), self.last_ext(node));
         match node.kind() {
             LITERAL => {
@@ -1438,14 +1775,19 @@ impl Lowerer<'_> {
             }
             NAME_REF => self.identifier(&first_token().unwrap()),
             SELF_EXPR => {
-                let s = self.add(Kind::SelfNode { current_class: self.current_class });
+                let s = self.add(Kind::SelfNode {
+                    current_class: self.current_class,
+                });
                 self.set_ext(s, start, end);
                 s
             }
             PAREN_EXPR => self.expression(&first_expression(node).unwrap()),
             UNARY_EXPR => {
                 let op = first_token().unwrap();
-                let operation = self.add(Kind::UnaryOp { operation: UnaryOp::Positive, operand: None });
+                let operation = self.add(Kind::UnaryOp {
+                    operation: UnaryOp::Positive,
+                    operand: None,
+                });
                 let op = match op.kind() {
                     MINUS => UnaryOp::Negative,
                     PLUS => UnaryOp::Positive,
@@ -1453,7 +1795,10 @@ impl Lowerer<'_> {
                     _ => UnaryOp::LogicNot,
                 };
                 let operand = first_expression(node).map(|e| self.expression(&e));
-                self.p.tree[operation].kind = Kind::UnaryOp { operation: op, operand };
+                self.p.tree[operation].kind = Kind::UnaryOp {
+                    operation: op,
+                    operand,
+                };
                 self.set_ext(operation, start, end);
                 operation
             }
@@ -1461,11 +1806,24 @@ impl Lowerer<'_> {
                 let exprs = expressions(node);
                 let left = self.expression(&exprs[0]);
                 let left_start = self.start_of(left);
-                let ops: Vec<SyntaxKind> =
-                    node.children_with_tokens().filter_map(|e| e.into_token()).filter(is_code).map(|t| t.kind()).collect();
+                let ops: Vec<SyntaxKind> = node
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .filter(is_code)
+                    .map(|t| t.kind())
+                    .collect();
                 let not_in = ops.contains(&NOT_KW) && ops.contains(&IN_KW);
-                let not_node = not_in.then(|| self.add(Kind::UnaryOp { operation: UnaryOp::LogicNot, operand: None }));
-                let operation = self.add(Kind::BinaryOp { operation: BinaryOp::Addition, left: Some(left), right: None });
+                let not_node = not_in.then(|| {
+                    self.add(Kind::UnaryOp {
+                        operation: UnaryOp::LogicNot,
+                        operand: None,
+                    })
+                });
+                let operation = self.add(Kind::BinaryOp {
+                    operation: BinaryOp::Addition,
+                    left: Some(left),
+                    right: None,
+                });
                 let right = exprs.get(1).map(|e| self.expression(e));
                 let kind = match *ops.iter().find(|k| **k != NOT_KW).unwrap() {
                     PLUS => BinaryOp::Addition,
@@ -1489,11 +1847,18 @@ impl Lowerer<'_> {
                     GREATER => BinaryOp::CompGreater,
                     _ => BinaryOp::CompGreaterEqual,
                 };
-                self.p.tree[operation].kind = Kind::BinaryOp { operation: kind, left: Some(left), right };
+                self.p.tree[operation].kind = Kind::BinaryOp {
+                    operation: kind,
+                    left: Some(left),
+                    right,
+                };
                 self.set_ext(operation, left_start, end);
                 match not_node {
                     Some(n) => {
-                        self.p.tree[n].kind = Kind::UnaryOp { operation: UnaryOp::LogicNot, operand: Some(operation) };
+                        self.p.tree[n].kind = Kind::UnaryOp {
+                            operation: UnaryOp::LogicNot,
+                            operand: Some(operation),
+                        };
                         self.set_ext(n, left_start, end);
                         n
                     }
@@ -1504,23 +1869,40 @@ impl Lowerer<'_> {
                 let exprs = expressions(node);
                 let true_expr = self.expression(&exprs[0]);
                 let s = self.start_of(true_expr);
-                let operation = self.add(Kind::TernaryOp { condition: None, true_expr: Some(true_expr), false_expr: None });
+                let operation = self.add(Kind::TernaryOp {
+                    condition: None,
+                    true_expr: Some(true_expr),
+                    false_expr: None,
+                });
                 let condition = exprs.get(1).map(|e| self.expression(e));
                 let false_expr = exprs.get(2).map(|e| self.expression(e));
-                self.p.tree[operation].kind = Kind::TernaryOp { condition, true_expr: Some(true_expr), false_expr };
+                self.p.tree[operation].kind = Kind::TernaryOp {
+                    condition,
+                    true_expr: Some(true_expr),
+                    false_expr,
+                };
                 self.set_ext(operation, s, end);
                 operation
             }
             ASSIGNMENT => {
                 let exprs = expressions(node);
                 let assignee = self.expression(&exprs[0]);
-                if let Kind::Identifier { source, source_node: Some(n), .. } = &self.p.tree[assignee].kind {
+                if let Kind::Identifier {
+                    source,
+                    source_node: Some(n),
+                    ..
+                } = &self.p.tree[assignee].kind
+                {
                     if *source != IdentifierSource::Undefined {
                         let n = *n;
                         self.add_usage(n, -1);
                     }
                 }
-                let op = node.children_with_tokens().filter_map(|e| e.into_token()).find(is_code).unwrap();
+                let op = node
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .find(is_code)
+                    .unwrap();
                 let operation = match op.kind() {
                     PLUS_EQUAL => AssignOp::Addition,
                     MINUS_EQUAL => AssignOp::Subtraction,
@@ -1536,8 +1918,12 @@ impl Lowerer<'_> {
                     _ => AssignOp::None,
                 };
                 let s = self.start_of(assignee);
-                let assignment =
-                    self.add(Kind::Assignment { operation, assignee: Some(assignee), assigned_value: None, use_conversion_assign: false });
+                let assignment = self.add(Kind::Assignment {
+                    operation,
+                    assignee: Some(assignee),
+                    assigned_value: None,
+                    use_conversion_assign: false,
+                });
                 let value = exprs.get(1).map(|e| self.expression(e));
                 if let Kind::Assignment { assigned_value, .. } = &mut self.p.tree[assignment].kind {
                     *assigned_value = value;
@@ -1557,14 +1943,21 @@ impl Lowerer<'_> {
             }
             ARRAY => {
                 let array = self.add(Kind::Array { elements: vec![] });
-                let elements = expressions(node).iter().map(|e| self.expression(e)).collect();
+                let elements = expressions(node)
+                    .iter()
+                    .map(|e| self.expression(e))
+                    .collect();
                 self.p.tree[array].kind = Kind::Array { elements };
                 self.set_ext(array, start, end);
                 array
             }
             DICT => {
-                let dictionary = self.add(Kind::Dictionary { elements: vec![], lua_style: false });
-                let entries: Vec<SyntaxNode> = node.children().filter(|n| n.kind() == DICT_ENTRY).collect();
+                let dictionary = self.add(Kind::Dictionary {
+                    elements: vec![],
+                    lua_style: false,
+                });
+                let entries: Vec<SyntaxNode> =
+                    node.children().filter(|n| n.kind() == DICT_ENTRY).collect();
                 let lua_style = entries.first().is_some_and(|e| has_child_token(e, EQUAL));
                 let mut elements = vec![];
                 for entry in entries {
@@ -1574,8 +1967,12 @@ impl Lowerer<'_> {
                         if let Some(k) = key {
                             self.p.tree[k].is_constant = true;
                             let v = match &self.p.tree[k].kind {
-                                Kind::Identifier { name, .. } => Some(Variant::StringName(name.clone())),
-                                Kind::Literal { value } => Some(Variant::StringName(value.as_str().unwrap_or_default().to_string())),
+                                Kind::Identifier { name, .. } => {
+                                    Some(Variant::StringName(name.clone()))
+                                }
+                                Kind::Literal { value } => Some(Variant::StringName(
+                                    value.as_str().unwrap_or_default().to_string(),
+                                )),
                                 _ => None,
                             };
                             if let Some(v) = v {
@@ -1586,17 +1983,33 @@ impl Lowerer<'_> {
                     let value = exprs.get(1).map(|e| self.expression(e));
                     elements.push((key, value));
                 }
-                self.p.tree[dictionary].kind = Kind::Dictionary { elements, lua_style };
+                self.p.tree[dictionary].kind = Kind::Dictionary {
+                    elements,
+                    lua_style,
+                };
                 self.set_ext(dictionary, start, end);
                 dictionary
             }
             ATTRIBUTE => {
                 let base = self.expression(&first_expression(node).unwrap());
                 let s = self.start_of(base);
-                let attribute = self.add(Kind::Subscript { base: Some(base), index: None, is_attribute: true });
-                let name = node.children_with_tokens().filter_map(|e| e.into_token()).filter(is_code).last().unwrap();
+                let attribute = self.add(Kind::Subscript {
+                    base: Some(base),
+                    index: None,
+                    is_attribute: true,
+                });
+                let name = node
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .filter(is_code)
+                    .last()
+                    .unwrap();
                 let id = self.identifier(&name);
-                self.p.tree[attribute].kind = Kind::Subscript { base: Some(base), index: Some(id), is_attribute: true };
+                self.p.tree[attribute].kind = Kind::Subscript {
+                    base: Some(base),
+                    index: Some(id),
+                    is_attribute: true,
+                };
                 self.set_ext(attribute, s, end);
                 attribute
             }
@@ -1604,32 +2017,60 @@ impl Lowerer<'_> {
                 let exprs = expressions(node);
                 let base = self.expression(&exprs[0]);
                 let s = self.start_of(base);
-                let subscript = self.add(Kind::Subscript { base: Some(base), index: None, is_attribute: false });
+                let subscript = self.add(Kind::Subscript {
+                    base: Some(base),
+                    index: None,
+                    is_attribute: false,
+                });
                 let index = exprs.get(1).map(|e| self.expression(e));
-                self.p.tree[subscript].kind = Kind::Subscript { base: Some(base), index, is_attribute: false };
+                self.p.tree[subscript].kind = Kind::Subscript {
+                    base: Some(base),
+                    index,
+                    is_attribute: false,
+                };
                 self.set_ext(subscript, s, end);
                 subscript
             }
             CAST => {
                 let operand = self.expression(&first_expression(node).unwrap());
                 let s = self.start_of(operand);
-                let cast = self.add(Kind::Cast { operand: Some(operand), cast_type: None });
+                let cast = self.add(Kind::Cast {
+                    operand: Some(operand),
+                    cast_type: None,
+                });
                 let cast_type = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
-                self.p.tree[cast].kind = Kind::Cast { operand: Some(operand), cast_type };
+                self.p.tree[cast].kind = Kind::Cast {
+                    operand: Some(operand),
+                    cast_type,
+                };
                 self.set_ext(cast, s, end);
                 cast
             }
             TYPE_TEST => {
                 let operand = self.expression(&first_expression(node).unwrap());
                 let s = self.start_of(operand);
-                let not_node = has_child_token(node, NOT_KW).then(|| self.add(Kind::UnaryOp { operation: UnaryOp::LogicNot, operand: None }));
-                let type_test = self.add(Kind::TypeTest { operand: Some(operand), test_type: None });
+                let not_node = has_child_token(node, NOT_KW).then(|| {
+                    self.add(Kind::UnaryOp {
+                        operation: UnaryOp::LogicNot,
+                        operand: None,
+                    })
+                });
+                let type_test = self.add(Kind::TypeTest {
+                    operand: Some(operand),
+                    test_type: None,
+                });
                 let test_type = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
-                self.p.tree[type_test].kind = Kind::TypeTest { operand: Some(operand), test_type };
+                self.p.tree[type_test].kind = Kind::TypeTest {
+                    operand: Some(operand),
+                    test_type,
+                };
                 self.set_ext(type_test, s, end);
                 match not_node {
                     Some(n) => {
-                        self.p.tree[n].kind = Kind::UnaryOp { operation: UnaryOp::LogicNot, operand: Some(type_test) };
+                        self.p.tree[n].kind = Kind::UnaryOp {
+                            operation: UnaryOp::LogicNot,
+                            operand: Some(type_test),
+                        };
                         self.set_ext(n, s, end);
                         n
                     }
@@ -1648,7 +2089,11 @@ impl Lowerer<'_> {
                             callee = Some(id);
                             function_name = t.text().to_string();
                         }
-                        None => function_name = self.function_name(self.current_function).unwrap_or_else(|| "<anonymous>".into()),
+                        None => {
+                            function_name = self
+                                .function_name(self.current_function)
+                                .unwrap_or_else(|| "<anonymous>".into())
+                        }
                     }
                 } else {
                     let c = self.expression(&first_expression(node).unwrap());
@@ -1656,19 +2101,41 @@ impl Lowerer<'_> {
                     callee = Some(c);
                     match &self.p.tree[c].kind {
                         Kind::Identifier { name, .. } => function_name = name.clone(),
-                        Kind::Subscript { is_attribute: true, index: Some(i), .. } => function_name = self.p.tree.name_of(*i),
+                        Kind::Subscript {
+                            is_attribute: true,
+                            index: Some(i),
+                            ..
+                        } => function_name = self.p.tree.name_of(*i),
                         _ => {}
                     }
                 }
-                let call = self.add(Kind::Call { callee, arguments: vec![], function_name: function_name.clone(), is_super, is_static: false });
-                let arguments = child_node(node, ARG_LIST).map(|a| expressions(&a)).unwrap_or_default();
+                let call = self.add(Kind::Call {
+                    callee,
+                    arguments: vec![],
+                    function_name: function_name.clone(),
+                    is_super,
+                    is_static: false,
+                });
+                let arguments = child_node(node, ARG_LIST)
+                    .map(|a| expressions(&a))
+                    .unwrap_or_default();
                 let arguments = arguments.iter().map(|e| self.expression(e)).collect();
-                self.p.tree[call].kind = Kind::Call { callee, arguments, function_name, is_super, is_static: false };
+                self.p.tree[call].kind = Kind::Call {
+                    callee,
+                    arguments,
+                    function_name,
+                    is_super,
+                    is_static: false,
+                };
                 self.set_ext(call, s, end);
                 call
             }
             GET_NODE => {
-                let toks: Vec<SyntaxToken> = node.children_with_tokens().filter_map(|e| e.into_token()).filter(is_code).collect();
+                let toks: Vec<SyntaxToken> = node
+                    .children_with_tokens()
+                    .filter_map(|e| e.into_token())
+                    .filter(is_code)
+                    .collect();
                 let use_dollar = toks[0].kind() == DOLLAR;
                 let mut full_path = String::new();
                 for t in &toks[if use_dollar { 1 } else { 0 }..] {
@@ -1679,13 +2146,21 @@ impl Lowerer<'_> {
                         _ => full_path.push_str(t.text()),
                     }
                 }
-                let get_node = self.add(Kind::GetNode { full_path, use_dollar });
+                let get_node = self.add(Kind::GetNode {
+                    full_path,
+                    use_dollar,
+                });
                 self.set_ext(get_node, start, end);
                 get_node
             }
             PRELOAD => {
-                let preload = self.add(Kind::Preload { path: None, resolved_path: "<missing path>".into() });
-                let path = child_node(node, ARG_LIST).and_then(|a| first_expression(&a)).map(|e| self.expression(&e));
+                let preload = self.add(Kind::Preload {
+                    path: None,
+                    resolved_path: "<missing path>".into(),
+                });
+                let path = child_node(node, ARG_LIST)
+                    .and_then(|a| first_expression(&a))
+                    .map(|e| self.expression(&e));
                 if let Kind::Preload { path: p, .. } = &mut self.p.tree[preload].kind {
                     *p = path;
                 }
@@ -1707,7 +2182,9 @@ impl Lowerer<'_> {
             use_self: false,
         });
         let function = self.add(Kind::Function(Box::default()));
-        let is_static = self.current_function.is_some_and(|f| self.p.tree.function(f).is_static);
+        let is_static = self
+            .current_function
+            .is_some_and(|f| self.p.tree.function(f).is_static);
         {
             let f = self.p.tree.function_mut(function);
             f.source_lambda = Some(lambda);
@@ -1756,13 +2233,20 @@ impl Lowerer<'_> {
         }
         let start = before.map(|t| self.ext(&t)).unwrap_or_default();
         let end = self.last_ext(node);
-        let ty = self.add(Kind::Type { type_chain: vec![], container_types: vec![] });
+        let ty = self.add(Kind::Type {
+            type_chain: vec![],
+            container_types: vec![],
+        });
         self.set_ext(ty, start, end);
         if has_child_token(node, VOID_KW) {
             return allow_void.then_some(ty);
         }
         let mut chain = vec![];
-        for t in node.children_with_tokens().filter_map(|e| e.into_token()).filter(|t| t.kind() == IDENTIFIER) {
+        for t in node
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == IDENTIFIER)
+        {
             chain.push(self.identifier(&t));
         }
         let mut containers = vec![];
@@ -1773,7 +2257,10 @@ impl Lowerer<'_> {
                 }
             }
         }
-        self.p.tree[ty].kind = Kind::Type { type_chain: chain, container_types: containers };
+        self.p.tree[ty].kind = Kind::Type {
+            type_chain: chain,
+            container_types: containers,
+        };
         Some(ty)
     }
 }

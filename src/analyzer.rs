@@ -14,7 +14,7 @@
 //! silent where it isn't sure instead of reporting a false error.
 
 use crate::ast::*;
-use crate::engine::{engine, Engine};
+use crate::engine::{Engine, engine};
 use crate::script::ParsedScript;
 use crate::types::{DataType, TypeKind, TypeSource, VariantType};
 use crate::variant::Variant;
@@ -53,7 +53,10 @@ const GDSCRIPT_FUNCTIONS: &[(&str, &str)] = &[
 ];
 
 fn gdscript_function(name: &str) -> Option<&'static str> {
-    GDSCRIPT_FUNCTIONS.iter().find(|(n, _)| *n == name).map(|(_, r)| *r)
+    GDSCRIPT_FUNCTIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, r)| *r)
 }
 
 #[derive(Clone)]
@@ -370,7 +373,9 @@ impl<'a> Analyzer<'a> {
     fn find_local(&self, suite: NodeId, name: &str) -> Option<Local> {
         let mut s = Some(suite);
         while let Some(id) = s {
-            let Kind::Suite(data) = &self.node(id).kind else { return None };
+            let Kind::Suite(data) = &self.node(id).kind else {
+                return None;
+            };
             if let Some(i) = data.locals_indices.get(name) {
                 return Some(data.locals[*i].clone());
             }
@@ -394,7 +399,11 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A native class's member, walking up its parents.
-    fn native_has(&self, mut class: String, f: impl Fn(&crate::engine::NativeClass) -> bool) -> Option<String> {
+    fn native_has(
+        &self,
+        mut class: String,
+        f: impl Fn(&crate::engine::NativeClass) -> bool,
+    ) -> Option<String> {
         while let Some(info) = self.e.classes.get(&class) {
             if f(info) {
                 return Some(class);
@@ -438,7 +447,11 @@ impl<'a> Analyzer<'a> {
             Base::Native("RefCounted".into())
         } else if extends.len() == 1 {
             let n = self.name(extends[0]);
-            if self.e.class_exists(&n) { Base::Native(n) } else { Base::Unknown }
+            if self.e.class_exists(&n) {
+                Base::Native(n)
+            } else {
+                Base::Unknown
+            }
         } else {
             Base::Unknown
         };
@@ -452,7 +465,13 @@ impl<'a> Analyzer<'a> {
             }
         }
         for m in &members {
-            if matches!(m.kind, MemberKind::Function | MemberKind::Variable | MemberKind::Constant | MemberKind::Signal) {
+            if matches!(
+                m.kind,
+                MemberKind::Function
+                    | MemberKind::Variable
+                    | MemberKind::Constant
+                    | MemberKind::Signal
+            ) {
                 for ann in self.node(m.node).annotations.clone() {
                     self.p.apply_annotation(ann, Some(m.node));
                 }
@@ -470,7 +489,12 @@ impl<'a> Analyzer<'a> {
                 MemberKind::Function => self.resolve_function_body(m.node),
                 MemberKind::Variable => {
                     let (setter, getter, style) = match &self.node(m.node).kind {
-                        Kind::Variable { setter, getter, property, .. } => (*setter, *getter, *property),
+                        Kind::Variable {
+                            setter,
+                            getter,
+                            property,
+                            ..
+                        } => (*setter, *getter, *property),
                         _ => (None, None, PropertyStyle::None),
                     };
                     if style == PropertyStyle::Inline {
@@ -484,7 +508,9 @@ impl<'a> Analyzer<'a> {
                             self.p.tree.function_mut(f).resolved_signature = true;
                             if Some(f) == getter {
                                 self.set_dt(f, member_type.clone());
-                            } else if let Some(param) = self.p.tree.function(f).parameters.first().copied() {
+                            } else if let Some(param) =
+                                self.p.tree.function(f).parameters.first().copied()
+                            {
                                 self.set_dt(param, member_type.clone());
                             }
                             self.resolve_function_body(f);
@@ -504,10 +530,16 @@ impl<'a> Analyzer<'a> {
             match &self.node(m.node).kind {
                 Kind::Variable { a, .. } => {
                     if a.usages == 0 && m.name.starts_with('_') {
-                        self.warn(a.identifier, "UNUSED_PRIVATE_CLASS_VARIABLE", vec![m.name.clone()]);
+                        self.warn(
+                            a.identifier,
+                            "UNUSED_PRIVATE_CLASS_VARIABLE",
+                            vec![m.name.clone()],
+                        );
                     }
                 }
-                Kind::Signal { identifier, usages, .. } => {
+                Kind::Signal {
+                    identifier, usages, ..
+                } => {
                     if *usages == 0 {
                         let id = *identifier;
                         self.warn(id, "UNUSED_SIGNAL", vec![m.name.clone()]);
@@ -536,7 +568,13 @@ impl<'a> Analyzer<'a> {
         let new_class = owner.or(self.current_class);
         let prev_class = std::mem::replace(&mut self.current_class, new_class);
         let prev_function = self.current_function.take();
-        let is_static = matches!(self.node(node).kind, Kind::Variable { is_static: true, .. });
+        let is_static = matches!(
+            self.node(node).kind,
+            Kind::Variable {
+                is_static: true,
+                ..
+            }
+        );
         let prev_static = std::mem::replace(&mut self.static_context, is_static);
         let is_constant = matches!(self.node(node).kind, Kind::Constant(_));
         let identifier = self.assignable(node).unwrap().identifier;
@@ -560,7 +598,10 @@ impl<'a> Analyzer<'a> {
     /// what the port can't resolve yet (script classes, enums...).
     fn resolve_datatype(&mut self, type_node: NodeId) -> DataType {
         let (chain, containers) = match &self.node(type_node).kind {
-            Kind::Type { type_chain, container_types } => (type_chain.clone(), container_types.clone()),
+            Kind::Type {
+                type_chain,
+                container_types,
+            } => (type_chain.clone(), container_types.clone()),
             _ => return DataType::unknown(),
         };
         if chain.is_empty() {
@@ -571,7 +612,13 @@ impl<'a> Analyzer<'a> {
         }
         let first = chain[0];
         let name = self.name(first);
-        if !matches!(self.node(first).kind, Kind::Identifier { source: IdentifierSource::Undefined, .. }) {
+        if !matches!(
+            self.node(first).kind,
+            Kind::Identifier {
+                source: IdentifierSource::Undefined,
+                ..
+            }
+        ) {
             return DataType::unknown(); // A local constant used as a type.
         }
         if let Kind::Identifier { suite: Some(s), .. } = self.node(first).kind {
@@ -580,12 +627,18 @@ impl<'a> Analyzer<'a> {
             }
         }
         let mut result = if name == "Variant" {
-            DataType { kind: TypeKind::Variant, type_source: TypeSource::AnnotatedExplicit, ..Default::default() }
+            DataType {
+                kind: TypeKind::Variant,
+                type_source: TypeSource::AnnotatedExplicit,
+                ..Default::default()
+            }
         } else if name == "void" {
             DataType::builtin(VariantType::Nil, TypeSource::AnnotatedExplicit)
         } else if let Some(t) = VariantType::from_name(&name) {
             DataType::builtin(t, TypeSource::AnnotatedExplicit)
-        } else if name == "Object" || (self.e.class_exists(&name) && !self.class_member_exists(&name)) {
+        } else if name == "Object"
+            || (self.e.class_exists(&name) && !self.class_member_exists(&name))
+        {
             DataType::native(&name, TypeSource::AnnotatedExplicit)
         } else if self.class_member_exists(&name)
             || global_classes().contains(&name)
@@ -594,7 +647,10 @@ impl<'a> Analyzer<'a> {
         {
             return DataType::unknown();
         } else {
-            self.push_error(format!("Could not find type \"{name}\" in the current scope."), type_node);
+            self.push_error(
+                format!("Could not find type \"{name}\" in the current scope."),
+                type_node,
+            );
             return DataType::unknown();
         };
         if !containers.is_empty() {
@@ -608,7 +664,10 @@ impl<'a> Analyzer<'a> {
                 }
                 result.set_container_element_type(i, t);
             }
-            if !matches!(result.builtin_type, VariantType::Array | VariantType::Dictionary) {
+            if !matches!(
+                result.builtin_type,
+                VariantType::Array | VariantType::Dictionary
+            ) {
                 return DataType::unknown();
             }
         }
@@ -627,7 +686,12 @@ impl<'a> Analyzer<'a> {
             match self.base_of(class) {
                 Base::Unknown => return true,
                 Base::Native(n) => {
-                    if self.native_has(n, |i| i.enums.contains(name) || i.constants.contains_key(name)).is_some() {
+                    if self
+                        .native_has(n, |i| {
+                            i.enums.contains(name) || i.constants.contains_key(name)
+                        })
+                        .is_some()
+                    {
                         return true;
                     }
                 }
@@ -642,19 +706,31 @@ impl<'a> Analyzer<'a> {
             return true;
         }
         if target.kind == TypeKind::Builtin {
-            let mut valid = source.kind == TypeKind::Builtin && target.builtin_type == source.builtin_type;
+            let mut valid =
+                source.kind == TypeKind::Builtin && target.builtin_type == source.builtin_type;
             if !valid && implicit {
                 valid = can_convert_strict(source.builtin_type, target.builtin_type);
             }
-            if valid && target.builtin_type == VariantType::Array && source.builtin_type == VariantType::Array {
+            if valid
+                && target.builtin_type == VariantType::Array
+                && source.builtin_type == VariantType::Array
+            {
                 if target.has_container_element_type(0) && source.has_container_element_type(0) {
-                    valid = target.container_element_types[0].same_as(&source.container_element_types[0]);
+                    valid = target.container_element_types[0]
+                        .same_as(&source.container_element_types[0]);
                 }
             }
-            if valid && target.builtin_type == VariantType::Dictionary && source.builtin_type == VariantType::Dictionary {
+            if valid
+                && target.builtin_type == VariantType::Dictionary
+                && source.builtin_type == VariantType::Dictionary
+            {
                 for i in 0..2 {
-                    if valid && target.has_container_element_type(i) && source.has_container_element_type(i) {
-                        valid = target.container_element_types[i].same_as(&source.container_element_types[i]);
+                    if valid
+                        && target.has_container_element_type(i)
+                        && source.has_container_element_type(i)
+                    {
+                        valid = target.container_element_types[i]
+                            .same_as(&source.container_element_types[i]);
                     }
                 }
             }
@@ -664,7 +740,9 @@ impl<'a> Analyzer<'a> {
             return true;
         }
         if target.kind == TypeKind::Native && source.kind == TypeKind::Native {
-            return self.e.is_parent_class(&source.native_type, &target.native_type);
+            return self
+                .e
+                .is_parent_class(&source.native_type, &target.native_type);
         }
         if target.kind == TypeKind::Native && source.kind == TypeKind::Builtin {
             return false;
@@ -675,39 +753,76 @@ impl<'a> Analyzer<'a> {
     /// Whether a compatibility check can be trusted for these types.
     fn checkable(t: &DataType) -> bool {
         !t.unknown
-            && matches!(t.kind, TypeKind::Builtin | TypeKind::Native | TypeKind::Variant)
+            && matches!(
+                t.kind,
+                TypeKind::Builtin | TypeKind::Native | TypeKind::Variant
+            )
             && t.container_element_types.iter().all(|c| !c.unknown)
     }
 
     fn get_operation_type(&self, op: &str, a: &DataType, b: Option<&DataType>) -> (DataType, bool) {
         if op == "and" || op == "or" {
-            return (DataType::builtin(VariantType::Bool, TypeSource::AnnotatedInferred), true);
+            return (
+                DataType::builtin(VariantType::Bool, TypeSource::AnnotatedInferred),
+                true,
+            );
         }
         let nil = DataType::builtin(VariantType::Nil, TypeSource::AnnotatedInferred);
         let b_type = b.unwrap_or(&nil);
         let hard = a.is_hard_type() && b_type.is_hard_type();
-        if op == "+" && a.builtin_type == VariantType::Array && b_type.builtin_type == VariantType::Array {
+        if op == "+"
+            && a.builtin_type == VariantType::Array
+            && b_type.builtin_type == VariantType::Array
+        {
             if a.has_container_element_type(0)
                 && b_type.has_container_element_type(0)
                 && a.container_element_types[0].same_as(&b_type.container_element_types[0])
             {
                 let mut r = a.clone();
-                r.type_source = if hard { TypeSource::AnnotatedInferred } else { TypeSource::Inferred };
+                r.type_source = if hard {
+                    TypeSource::AnnotatedInferred
+                } else {
+                    TypeSource::Inferred
+                };
                 return (r, true);
             }
         }
         let an = a.builtin_type.name();
-        let bn = if b.is_some() { b_type.builtin_type.name() } else { "" };
+        let bn = if b.is_some() {
+            b_type.builtin_type.name()
+        } else {
+            ""
+        };
         match self.e.operator_return(op, an, bn) {
             Some(ret) => {
-                let t = if ret == "Variant" { VariantType::Nil } else { VariantType::from_name(ret).unwrap_or(VariantType::Object) };
-                let mut r = DataType::builtin(t, if hard { TypeSource::AnnotatedInferred } else { TypeSource::Inferred });
+                let t = if ret == "Variant" {
+                    VariantType::Nil
+                } else {
+                    VariantType::from_name(ret).unwrap_or(VariantType::Object)
+                };
+                let mut r = DataType::builtin(
+                    t,
+                    if hard {
+                        TypeSource::AnnotatedInferred
+                    } else {
+                        TypeSource::Inferred
+                    },
+                );
                 if ret == "Variant" {
-                    r = DataType { kind: TypeKind::Variant, ..Default::default() };
+                    r = DataType {
+                        kind: TypeKind::Variant,
+                        ..Default::default()
+                    };
                 }
                 (r, true)
             }
-            None => (DataType { kind: TypeKind::Variant, ..Default::default() }, !hard),
+            None => (
+                DataType {
+                    kind: TypeKind::Variant,
+                    ..Default::default()
+                },
+                !hard,
+            ),
         }
     }
 
@@ -717,9 +832,17 @@ impl<'a> Analyzer<'a> {
     fn resolve_assignable(&mut self, node: NodeId, kind: &str) {
         let a = self.assignable(node).unwrap();
         let is_constant = matches!(self.node(node).kind, Kind::Constant(_));
-        let mut ty = DataType { kind: TypeKind::Variant, ..Default::default() };
+        let mut ty = DataType {
+            kind: TypeKind::Variant,
+            ..Default::default()
+        };
 
-        if let Kind::Identifier { suite: Some(s), name, .. } = &self.node(a.identifier).kind {
+        if let Kind::Identifier {
+            suite: Some(s),
+            name,
+            ..
+        } = &self.node(a.identifier).kind
+        {
             let name = name.clone();
             if let Some(parent) = self.p.tree.suite(*s).parent_block {
                 if let Some(local) = self.find_local(parent, &name) {
@@ -730,7 +853,11 @@ impl<'a> Analyzer<'a> {
                         LocalKind::ForVariable => "for loop iterator",
                         LocalKind::PatternBind => "pattern bind",
                     };
-                    self.warn(a.identifier, "CONFUSABLE_LOCAL_DECLARATION", vec![kind_name.to_string(), name]);
+                    self.warn(
+                        a.identifier,
+                        "CONFUSABLE_LOCAL_DECLARATION",
+                        vec![kind_name.to_string(), name],
+                    );
                 }
             }
         }
@@ -745,8 +872,14 @@ impl<'a> Analyzer<'a> {
 
         if let Some(init) = a.initializer {
             self.reduce_expression(init, false);
-            let init_kind_is_container = matches!(self.node(init).kind, Kind::Array { .. } | Kind::Dictionary { .. });
-            if has_specified && !specified.container_element_types.is_empty() && init_kind_is_container {
+            let init_kind_is_container = matches!(
+                self.node(init).kind,
+                Kind::Array { .. } | Kind::Dictionary { .. }
+            );
+            if has_specified
+                && !specified.container_element_types.is_empty()
+                && init_kind_is_container
+            {
                 // `update_array_literal_element_type`: not ported, the literal takes the type.
                 let mut t = specified.clone();
                 t.unknown = true;
@@ -767,7 +900,10 @@ impl<'a> Analyzer<'a> {
                             format!("Cannot infer the type of \"{name}\" {kind} because the value doesn't have a set type."),
                             init,
                         );
-                    } else if init_type.kind == TypeKind::Builtin && init_type.builtin_type == VariantType::Nil && !is_constant {
+                    } else if init_type.kind == TypeKind::Builtin
+                        && init_type.builtin_type == VariantType::Nil
+                        && !is_constant
+                    {
                         self.push_error(format!("Cannot infer the type of \"{name}\" {kind} because the value is \"null\"."), init);
                     }
                     if init_type.is_hard_type() && init_type.is_variant() {
@@ -777,13 +913,22 @@ impl<'a> Analyzer<'a> {
                 if !has_specified {
                     ty = init_type.clone();
                     if !ty.is_set()
-                        || (ty.is_hard_type() && ty.kind == TypeKind::Builtin && ty.builtin_type == VariantType::Nil && !is_constant)
+                        || (ty.is_hard_type()
+                            && ty.kind == TypeKind::Builtin
+                            && ty.builtin_type == VariantType::Nil
+                            && !is_constant)
                     {
                         ty.kind = TypeKind::Variant;
                     }
-                    ty.type_source =
-                        if a.infer_datatype || is_constant { TypeSource::AnnotatedInferred } else { TypeSource::Inferred };
-                } else if !specified.is_variant() && Self::checkable(&specified) && Self::checkable(&init_type) {
+                    ty.type_source = if a.infer_datatype || is_constant {
+                        TypeSource::AnnotatedInferred
+                    } else {
+                        TypeSource::Inferred
+                    };
+                } else if !specified.is_variant()
+                    && Self::checkable(&specified)
+                    && Self::checkable(&init_type)
+                {
                     if init_type.is_variant() || !init_type.is_hard_type() {
                         // Unsafe but allowed.
                     } else if !self.is_type_compatible(&specified, &init_type, true) {
@@ -799,10 +944,14 @@ impl<'a> Analyzer<'a> {
                                 init,
                             );
                         }
-                    } else if (specified.has_container_element_type(0) && !init_type.has_container_element_type(0))
-                        || (specified.has_container_element_type(1) && !init_type.has_container_element_type(1))
+                    } else if (specified.has_container_element_type(0)
+                        && !init_type.has_container_element_type(0))
+                        || (specified.has_container_element_type(1)
+                            && !init_type.has_container_element_type(1))
                     {
-                    } else if specified.builtin_type == VariantType::Int && init_type.builtin_type == VariantType::Float {
+                    } else if specified.builtin_type == VariantType::Int
+                        && init_type.builtin_type == VariantType::Float
+                    {
                         self.warn(init, "NARROWING_CONVERSION", vec![]);
                     }
                 }
@@ -826,7 +975,14 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if !self.is_type_compatible(ty, &expr_type, true) {
-            self.push_error(format!("Cannot {usage} a value of type \"{}\" as \"{}\".", expr_type.to_string(), ty.to_string()), expr);
+            self.push_error(
+                format!(
+                    "Cannot {usage} a value of type \"{}\" as \"{}\".",
+                    expr_type.to_string(),
+                    ty.to_string()
+                ),
+                expr,
+            );
             return;
         }
         let value = self.node(expr).reduced_value.clone();
@@ -844,7 +1000,9 @@ impl<'a> Analyzer<'a> {
             (Variant::Float(f), VariantType::Bool) => Some(Variant::Bool(*f != 0.0)),
             (Variant::String(s), VariantType::StringName) => Some(Variant::StringName(s.clone())),
             (Variant::String(s), VariantType::NodePath) => Some(Variant::NodePath(s.clone())),
-            (Variant::StringName(s) | Variant::NodePath(s), VariantType::String) => Some(Variant::String(s.clone())),
+            (Variant::StringName(s) | Variant::NodePath(s), VariantType::String) => {
+                Some(Variant::String(s.clone()))
+            }
             _ => None,
         };
         if ty.builtin_type == VariantType::Int && value_type.builtin_type == VariantType::Float {
@@ -860,7 +1018,8 @@ impl<'a> Analyzer<'a> {
     /// `is_shadowing`.
     fn is_shadowing(&mut self, identifier: NodeId, context: &str, in_local_scope: bool) {
         let name = self.name(identifier);
-        let global = if gdscript_function(&name).is_some() || name == "preload" || name == "assert" {
+        let global = if gdscript_function(&name).is_some() || name == "preload" || name == "assert"
+        {
             Some("built-in function".to_string())
         } else if self.e.utility_functions.contains_key(&name) {
             Some("built-in function".to_string())
@@ -875,10 +1034,16 @@ impl<'a> Analyzer<'a> {
             None
         };
         if let Some(what) = global {
-            self.warn(identifier, "SHADOWED_GLOBAL_IDENTIFIER", vec![context.to_string(), name, what]);
+            self.warn(
+                identifier,
+                "SHADOWED_GLOBAL_IDENTIFIER",
+                vec![context.to_string(), name, what],
+            );
             return;
         }
-        let Some(class) = self.current_class else { return };
+        let Some(class) = self.current_class else {
+            return;
+        };
         if in_local_scope {
             let data = self.p.tree.class(class);
             if let Some(m) = data.get_member(&name) {
@@ -896,13 +1061,24 @@ impl<'a> Analyzer<'a> {
                     Some(ev) => ev.line,
                     None => self.node(m.node).start_line,
                 };
-                self.warn(identifier, "SHADOWED_VARIABLE", vec![context.to_string(), name, type_name.to_string(), line.to_string()]);
+                self.warn(
+                    identifier,
+                    "SHADOWED_VARIABLE",
+                    vec![
+                        context.to_string(),
+                        name,
+                        type_name.to_string(),
+                        line.to_string(),
+                    ],
+                );
                 return;
             }
         }
         if let Base::Native(mut native) = self.base_of(class) {
             loop {
-                let Some(info) = self.e.classes.get(&native) else { break };
+                let Some(info) = self.e.classes.get(&native) else {
+                    break;
+                };
                 let what = if info.methods.contains_key(&name) {
                     "method"
                 } else if info.signals.contains(&name) {
@@ -954,22 +1130,35 @@ impl<'a> Analyzer<'a> {
         }
         self.p.tree.function_mut(f).resolved_signature = true;
         let prev_function = self.current_function.replace(f);
-        let prev_static = std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
+        let prev_static =
+            std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
         let fd = self.p.tree.function(f).clone();
         let visible = self.function_visible_name(f);
-        let params: Vec<NodeId> = fd.parameters.iter().copied().chain(fd.rest_parameter).collect();
+        let params: Vec<NodeId> = fd
+            .parameters
+            .iter()
+            .copied()
+            .chain(fd.rest_parameter)
+            .collect();
         for param in params {
             self.resolve_assignable(param, "parameter");
             let a = self.assignable(param).unwrap();
             let pname = self.name(a.identifier);
             if a.usages == 0 && !pname.starts_with('_') && !fd.is_abstract {
-                self.warn(a.identifier, "UNUSED_PARAMETER", vec![visible.clone(), pname]);
+                self.warn(
+                    a.identifier,
+                    "UNUSED_PARAMETER",
+                    vec![visible.clone(), pname],
+                );
             }
             self.is_shadowing(a.identifier, "function parameter", true);
         }
         let ret = match fd.return_type {
             Some(t) => self.resolve_datatype(t),
-            None => DataType { kind: TypeKind::Variant, ..Default::default() },
+            None => DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            },
         };
         self.set_dt(f, ret);
         self.current_function = prev_function;
@@ -981,9 +1170,12 @@ impl<'a> Analyzer<'a> {
             return;
         }
         self.p.tree.function_mut(f).resolved_body = true;
-        let Some(body) = self.p.tree.function(f).body else { return };
+        let Some(body) = self.p.tree.function(f).body else {
+            return;
+        };
         let prev_function = self.current_function.replace(f);
-        let prev_static = std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
+        let prev_static =
+            std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
         self.resolve_suite(body);
         self.current_function = prev_function;
         self.static_context = prev_static;
@@ -1020,7 +1212,11 @@ impl<'a> Analyzer<'a> {
                 }
                 self.is_shadowing(a.identifier, "constant", true);
             }
-            Kind::If { condition, true_block, false_block } => {
+            Kind::If {
+                condition,
+                true_block,
+                false_block,
+            } => {
                 if let Some(c) = condition {
                     self.reduce_expression(c, false);
                 }
@@ -1028,7 +1224,12 @@ impl<'a> Analyzer<'a> {
                     self.resolve_suite(b);
                 }
             }
-            Kind::For { variable, datatype_specifier, list, loop_body } => {
+            Kind::For {
+                variable,
+                datatype_specifier,
+                list,
+                loop_body,
+            } => {
                 if let Some(l) = list {
                     self.reduce_expression(l, false);
                 }
@@ -1043,7 +1244,10 @@ impl<'a> Analyzer<'a> {
                     self.resolve_suite(b);
                 }
             }
-            Kind::While { condition, loop_body } => {
+            Kind::While {
+                condition,
+                loop_body,
+            } => {
                 if let Some(c) = condition {
                     self.reduce_expression(c, false);
                 }
@@ -1057,7 +1261,15 @@ impl<'a> Analyzer<'a> {
                 }
                 let test_type = test.map(|t| self.dt(t)).unwrap_or_else(DataType::unknown);
                 for b in branches {
-                    let Kind::MatchBranch { patterns, block, guard_body, .. } = self.node(b).kind.clone() else { continue };
+                    let Kind::MatchBranch {
+                        patterns,
+                        block,
+                        guard_body,
+                        ..
+                    } = self.node(b).kind.clone()
+                    else {
+                        continue;
+                    };
                     for p in patterns {
                         self.resolve_match_pattern(p, &test_type);
                     }
@@ -1086,7 +1298,12 @@ impl<'a> Analyzer<'a> {
                         let v = self.node(c).reduced_value.clone();
                         if v.booleanize() {
                             self.warn(c, "ASSERT_ALWAYS_TRUE", vec![]);
-                        } else if !matches!(&self.node(c).kind, Kind::Literal { value: Variant::Bool(_) }) {
+                        } else if !matches!(
+                            &self.node(c).kind,
+                            Kind::Literal {
+                                value: Variant::Bool(_)
+                            }
+                        ) {
                             self.warn(c, "ASSERT_ALWAYS_FALSE", vec![]);
                         }
                     }
@@ -1103,7 +1320,16 @@ impl<'a> Analyzer<'a> {
     }
 
     fn resolve_match_pattern(&mut self, pattern: NodeId, test_type: &DataType) {
-        let Kind::Pattern { kind, node, array, dictionary, binds: _ } = self.node(pattern).kind.clone() else { return };
+        let Kind::Pattern {
+            kind,
+            node,
+            array,
+            dictionary,
+            binds: _,
+        } = self.node(pattern).kind.clone()
+        else {
+            return;
+        };
         match kind {
             PatternKind::Expression | PatternKind::Literal => {
                 if let Some(n) = node {
@@ -1112,7 +1338,11 @@ impl<'a> Analyzer<'a> {
             }
             PatternKind::Bind => {
                 if let Some(id) = node {
-                    let mut t = if test_type.unknown { DataType::unknown() } else { test_type.clone() };
+                    let mut t = if test_type.unknown {
+                        DataType::unknown()
+                    } else {
+                        test_type.clone()
+                    };
                     t.unknown = true; // Bind types aren't ported yet.
                     self.set_dt(id, t);
                     self.is_shadowing(id, "pattern bind", true);
@@ -1163,11 +1393,17 @@ impl<'a> Analyzer<'a> {
                 self.set_dt(expr, type_from_variant(&value));
             }
             Kind::Identifier { .. } => self.reduce_identifier(expr, can_be_builtin),
-            Kind::BinaryOp { operation, left, right } => self.reduce_binary_op(expr, operation, left, right),
+            Kind::BinaryOp {
+                operation,
+                left,
+                right,
+            } => self.reduce_binary_op(expr, operation, left, right),
             Kind::UnaryOp { operation, operand } => self.reduce_unary_op(expr, operation, operand),
-            Kind::TernaryOp { condition, true_expr, false_expr } => {
-                self.reduce_ternary_op(expr, condition, true_expr, false_expr, is_root)
-            }
+            Kind::TernaryOp {
+                condition,
+                true_expr,
+                false_expr,
+            } => self.reduce_ternary_op(expr, condition, true_expr, false_expr, is_root),
             Kind::Array { elements } => {
                 for e in elements {
                     self.reduce_expression(e, false);
@@ -1176,19 +1412,38 @@ impl<'a> Analyzer<'a> {
                 t.is_constant = true;
                 self.set_dt(expr, t);
             }
-            Kind::Dictionary { elements, lua_style } => self.reduce_dictionary(expr, elements, lua_style),
-            Kind::Assignment { operation, assignee, assigned_value, .. } => {
-                self.reduce_assignment(expr, operation, assignee, assigned_value)
+            Kind::Dictionary {
+                elements,
+                lua_style,
+            } => self.reduce_dictionary(expr, elements, lua_style),
+            Kind::Assignment {
+                operation,
+                assignee,
+                assigned_value,
+                ..
+            } => self.reduce_assignment(expr, operation, assignee, assigned_value),
+            Kind::TypeTest { operand, test_type } => {
+                self.reduce_type_test(expr, operand, test_type)
             }
-            Kind::TypeTest { operand, test_type } => self.reduce_type_test(expr, operand, test_type),
-            Kind::Call { callee, arguments, function_name, is_super, .. } => {
-                self.reduce_call(expr, callee, arguments, function_name, is_super)
-            }
-            Kind::Subscript { base, index, is_attribute } => self.reduce_subscript(expr, base, index, is_attribute),
+            Kind::Call {
+                callee,
+                arguments,
+                function_name,
+                is_super,
+                ..
+            } => self.reduce_call(expr, callee, arguments, function_name, is_super),
+            Kind::Subscript {
+                base,
+                index,
+                is_attribute,
+            } => self.reduce_subscript(expr, base, index, is_attribute),
             Kind::Lambda { function, .. } => {
                 self.resolve_function_signature(function);
                 self.resolve_function_body(function);
-                self.set_dt(expr, DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit));
+                self.set_dt(
+                    expr,
+                    DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit),
+                );
             }
             Kind::Await { to_await } => {
                 if let Some(t) = to_await {
@@ -1218,12 +1473,21 @@ impl<'a> Analyzer<'a> {
 
     fn reduce_identifier(&mut self, id: NodeId, can_be_builtin: bool) {
         let (name, source, source_node) = match &self.node(id).kind {
-            Kind::Identifier { name, source, source_node, .. } => (name.clone(), *source, *source_node),
+            Kind::Identifier {
+                name,
+                source,
+                source_node,
+                ..
+            } => (name.clone(), *source, *source_node),
             _ => return,
         };
         match source {
-            IdentifierSource::FunctionParameter | IdentifierSource::LocalVariable | IdentifierSource::LocalConstant => {
-                let Some(src) = source_node else { return self.set_dt(id, DataType::unknown()) };
+            IdentifierSource::FunctionParameter
+            | IdentifierSource::LocalVariable
+            | IdentifierSource::LocalConstant => {
+                let Some(src) = source_node else {
+                    return self.set_dt(id, DataType::unknown());
+                };
                 let t = self.dt(src);
                 self.set_dt(id, t.clone());
                 if source == IdentifierSource::LocalConstant {
@@ -1249,7 +1513,10 @@ impl<'a> Analyzer<'a> {
                         _ => 1,
                     };
                     let t = self.dt(id);
-                    if assignments == 0 && !t.unknown && !(t.is_hard_type() && t.kind == TypeKind::Builtin) {
+                    if assignments == 0
+                        && !t.unknown
+                        && !(t.is_hard_type() && t.kind == TypeKind::Builtin)
+                    {
                         self.warn(id, "UNASSIGNED_VARIABLE", vec![name]);
                     }
                 }
@@ -1282,7 +1549,10 @@ impl<'a> Analyzer<'a> {
             }
             return;
         }
-        if self.e.class_exists(&name) || global_classes().contains(&name) || self.e.global_enums.contains(&name) {
+        if self.e.class_exists(&name)
+            || global_classes().contains(&name)
+            || self.e.global_enums.contains(&name)
+        {
             self.set_dt(id, DataType::unknown());
             return;
         }
@@ -1304,14 +1574,20 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if self.e.utility_functions.contains_key(&name) || gdscript_function(&name).is_some() {
-            self.set_dt(id, DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit));
+            self.set_dt(
+                id,
+                DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit),
+            );
             return;
         }
         if can_be_builtin && name == "Variant" {
             self.set_dt(id, DataType::unknown());
             return;
         }
-        self.push_error(format!("Identifier \"{name}\" not declared in the current scope."), id);
+        self.push_error(
+            format!("Identifier \"{name}\" not declared in the current scope."),
+            id,
+        );
         self.set_dt(id, DataType::unknown());
     }
 
@@ -1356,13 +1632,15 @@ impl<'a> Analyzer<'a> {
                         if let Kind::Signal { usages, .. } = &mut self.p.tree[m.node].kind {
                             *usages += 1;
                         }
-                        let mut t = DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit);
+                        let mut t =
+                            DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit);
                         t.is_constant = true;
                         self.set_dt(id, t);
                     }
                     MemberKind::Function => {
                         // `make_callable_type`
-                        let mut t = DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit);
+                        let mut t =
+                            DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit);
                         t.is_constant = true;
                         self.set_dt(id, t);
                     }
@@ -1384,7 +1662,9 @@ impl<'a> Analyzer<'a> {
                 }
                 Base::Native(n) => {
                     let e = self.e;
-                    if let Some(owner) = self.native_has(n.clone(), |i| i.properties.contains_key(name)) {
+                    if let Some(owner) =
+                        self.native_has(n.clone(), |i| i.properties.contains_key(name))
+                    {
                         let t = if is_current {
                             self.type_from_engine(&e.classes[&owner].properties[name])
                         } else {
@@ -1393,15 +1673,34 @@ impl<'a> Analyzer<'a> {
                         self.set_dt(id, t);
                         return true;
                     }
-                    if self.native_has(n.clone(), |i| i.methods.contains_key(name)).is_some() {
-                        self.set_dt(id, DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit));
+                    if self
+                        .native_has(n.clone(), |i| i.methods.contains_key(name))
+                        .is_some()
+                    {
+                        self.set_dt(
+                            id,
+                            DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit),
+                        );
                         return true;
                     }
-                    if self.native_has(n.clone(), |i| i.signals.contains(name)).is_some() {
-                        self.set_dt(id, DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit));
+                    if self
+                        .native_has(n.clone(), |i| i.signals.contains(name))
+                        .is_some()
+                    {
+                        self.set_dt(
+                            id,
+                            DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit),
+                        );
                         return true;
                     }
-                    if self.native_has(n, |i| i.constants.contains_key(name) || i.enums.contains(name) || i.enum_values.contains(name)).is_some() {
+                    if self
+                        .native_has(n, |i| {
+                            i.constants.contains_key(name)
+                                || i.enums.contains(name)
+                                || i.enum_values.contains(name)
+                        })
+                        .is_some()
+                    {
                         self.set_dt(id, DataType::unknown());
                         return true;
                     }
@@ -1415,25 +1714,48 @@ impl<'a> Analyzer<'a> {
         false
     }
 
-    fn reduce_binary_op(&mut self, expr: NodeId, op: BinaryOp, left: Option<NodeId>, right: Option<NodeId>) {
+    fn reduce_binary_op(
+        &mut self,
+        expr: NodeId,
+        op: BinaryOp,
+        left: Option<NodeId>,
+        right: Option<NodeId>,
+    ) {
         for o in [left, right].into_iter().flatten() {
             self.reduce_expression(o, false);
         }
-        let (Some(l), Some(r)) = (left, right) else { return self.set_dt(expr, DataType::unknown()) };
+        let (Some(l), Some(r)) = (left, right) else {
+            return self.set_dt(expr, DataType::unknown());
+        };
         let (lt, rt) = (self.dt(l), self.dt(r));
         // Operators on objects aren't in the engine data: not ported.
-        if lt.unknown || rt.unknown || !Self::checkable(&lt) || !Self::checkable(&rt) || lt.kind == TypeKind::Native || rt.kind == TypeKind::Native {
+        if lt.unknown
+            || rt.unknown
+            || !Self::checkable(&lt)
+            || !Self::checkable(&rt)
+            || lt.kind == TypeKind::Native
+            || rt.kind == TypeKind::Native
+        {
             return self.set_dt(expr, DataType::unknown());
         }
         let name = op_name(op);
         if op == BinaryOp::Division
-            && matches!(lt.builtin_type, VariantType::Int | VariantType::Vector2i | VariantType::Vector3i | VariantType::Vector4i)
+            && matches!(
+                lt.builtin_type,
+                VariantType::Int
+                    | VariantType::Vector2i
+                    | VariantType::Vector3i
+                    | VariantType::Vector4i
+            )
             && (rt.builtin_type == VariantType::Int || rt.builtin_type == lt.builtin_type)
         {
             self.warn(expr, "INTEGER_DIVISION", vec![]);
         }
         if self.node(l).is_constant && self.node(r).is_constant {
-            let (lv, rv) = (self.node(l).reduced_value.clone(), self.node(r).reduced_value.clone());
+            let (lv, rv) = (
+                self.node(l).reduced_value.clone(),
+                self.node(r).reduced_value.clone(),
+            );
             match evaluate(self.e, name, &lv, Some(&rv)) {
                 Eval::Value(v) => {
                     self.p.tree[expr].is_constant = true;
@@ -1442,7 +1764,11 @@ impl<'a> Analyzer<'a> {
                 }
                 Eval::Invalid => {
                     self.push_error(
-                        format!("Invalid operands to operator {name}, {} and {}.", variant_type_of(&lv).name(), variant_type_of(&rv).name()),
+                        format!(
+                            "Invalid operands to operator {name}, {} and {}.",
+                            variant_type_of(&lv).name(),
+                            variant_type_of(&rv).name()
+                        ),
                         expr,
                     );
                     self.p.tree[expr].is_constant = true;
@@ -1452,18 +1778,28 @@ impl<'a> Analyzer<'a> {
             }
             return;
         }
-        let is_nil = |t: &DataType| t.kind == TypeKind::Builtin && t.builtin_type == VariantType::Nil;
-        let result = if matches!(op, BinaryOp::CompEqual | BinaryOp::CompNotEqual) && (is_nil(&lt) || is_nil(&rt)) {
+        let is_nil =
+            |t: &DataType| t.kind == TypeKind::Builtin && t.builtin_type == VariantType::Nil;
+        let result = if matches!(op, BinaryOp::CompEqual | BinaryOp::CompNotEqual)
+            && (is_nil(&lt) || is_nil(&rt))
+        {
             DataType::builtin(VariantType::Bool, TypeSource::AnnotatedExplicit)
         } else if op == BinaryOp::Modulo && lt.builtin_type == VariantType::String {
             DataType::builtin(VariantType::String, lt.type_source)
         } else if lt.is_variant() || rt.is_variant() {
-            DataType { kind: TypeKind::Variant, ..Default::default() }
+            DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            }
         } else {
             let (t, valid) = self.get_operation_type(name, &lt, Some(&rt));
             if !valid {
                 self.push_error(
-                    format!("Invalid operands \"{}\" and \"{}\" for \"{name}\" operator.", lt.to_string(), rt.to_string()),
+                    format!(
+                        "Invalid operands \"{}\" and \"{}\" for \"{name}\" operator.",
+                        lt.to_string(),
+                        rt.to_string()
+                    ),
                     expr,
                 );
             }
@@ -1473,7 +1809,9 @@ impl<'a> Analyzer<'a> {
     }
 
     fn reduce_unary_op(&mut self, expr: NodeId, op: UnaryOp, operand: Option<NodeId>) {
-        let Some(o) = operand else { return self.set_dt(expr, DataType::unknown()) };
+        let Some(o) = operand else {
+            return self.set_dt(expr, DataType::unknown());
+        };
         self.reduce_expression(o, false);
         let t = self.dt(o);
         if t.unknown || !Self::checkable(&t) || t.kind == TypeKind::Native {
@@ -1491,11 +1829,20 @@ impl<'a> Analyzer<'a> {
             }
         }
         let result = if t.is_variant() {
-            DataType { kind: TypeKind::Variant, ..Default::default() }
+            DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            }
         } else {
             let (r, valid) = self.get_operation_type(name, &t, None);
             if !valid {
-                self.push_error(format!("Invalid operand of type \"{}\" for unary operator \"{name}\".", t.to_string()), expr);
+                self.push_error(
+                    format!(
+                        "Invalid operand of type \"{}\" for unary operator \"{name}\".",
+                        t.to_string()
+                    ),
+                    expr,
+                );
             }
             r
         };
@@ -1516,7 +1863,9 @@ impl<'a> Analyzer<'a> {
         for e in [true_expr, false_expr].into_iter().flatten() {
             self.reduce_expression(e, is_root);
         }
-        let (Some(t), Some(f)) = (true_expr, false_expr) else { return self.set_dt(expr, DataType::unknown()) };
+        let (Some(t), Some(f)) = (true_expr, false_expr) else {
+            return self.set_dt(expr, DataType::unknown());
+        };
         let (tt, ft) = (self.dt(t), self.dt(f));
         if tt.unknown || ft.unknown || !Self::checkable(&tt) || !Self::checkable(&ft) {
             return self.set_dt(expr, DataType::unknown());
@@ -1524,13 +1873,20 @@ impl<'a> Analyzer<'a> {
         if let Some(c) = condition {
             if self.node(c).is_constant && self.node(t).is_constant && self.node(f).is_constant {
                 self.p.tree[expr].is_constant = true;
-                let v = if self.node(c).reduced_value.booleanize() { self.node(t).reduced_value.clone() } else { self.node(f).reduced_value.clone() };
+                let v = if self.node(c).reduced_value.booleanize() {
+                    self.node(t).reduced_value.clone()
+                } else {
+                    self.node(f).reduced_value.clone()
+                };
                 self.p.tree[expr].reduced_value = v;
             }
         }
         let mut result;
         if tt.is_variant() || ft.is_variant() {
-            result = DataType { kind: TypeKind::Variant, ..Default::default() };
+            result = DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            };
         } else {
             result = tt.clone();
             if !self.is_type_compatible(&tt, &ft, false) {
@@ -1541,12 +1897,20 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
-        result.type_source =
-            if tt.is_hard_type() && ft.is_hard_type() { TypeSource::AnnotatedInferred } else { TypeSource::Inferred };
+        result.type_source = if tt.is_hard_type() && ft.is_hard_type() {
+            TypeSource::AnnotatedInferred
+        } else {
+            TypeSource::Inferred
+        };
         self.set_dt(expr, result);
     }
 
-    fn reduce_dictionary(&mut self, expr: NodeId, elements: Vec<(Option<NodeId>, Option<NodeId>)>, lua_style: bool) {
+    fn reduce_dictionary(
+        &mut self,
+        expr: NodeId,
+        elements: Vec<(Option<NodeId>, Option<NodeId>)>,
+        lua_style: bool,
+    ) {
         let mut seen: Vec<(Variant, NodeId)> = Vec::new();
         for (k, v) in elements {
             if let (Some(k), false) = (k, lua_style) {
@@ -1556,11 +1920,19 @@ impl<'a> Analyzer<'a> {
                 self.reduce_expression(v, false);
             }
             let (Some(k), Some(v)) = (k, v) else { continue };
-            if self.node(k).is_constant && !self.dt(k).unknown || (lua_style && self.node(k).is_constant) {
+            if self.node(k).is_constant && !self.dt(k).unknown
+                || (lua_style && self.node(k).is_constant)
+            {
                 let key = self.node(k).reduced_value.clone();
                 if let Some((_, first)) = seen.iter().find(|(s, _)| s.same_key(&key)) {
                     let line = self.node(*first).start_line;
-                    self.push_error(format!("Key \"{}\" was already used in this dictionary (at line {line}).", key.stringify()), k);
+                    self.push_error(
+                        format!(
+                            "Key \"{}\" was already used in this dictionary (at line {line}).",
+                            key.stringify()
+                        ),
+                        k,
+                    );
                 } else {
                     seen.push((key, v));
                 }
@@ -1571,19 +1943,32 @@ impl<'a> Analyzer<'a> {
         self.set_dt(expr, t);
     }
 
-    fn reduce_assignment(&mut self, expr: NodeId, operation: AssignOp, assignee: Option<NodeId>, value: Option<NodeId>) {
+    fn reduce_assignment(
+        &mut self,
+        expr: NodeId,
+        operation: AssignOp,
+        assignee: Option<NodeId>,
+        value: Option<NodeId>,
+    ) {
         if let Some(v) = value {
             self.reduce_expression(v, false);
         }
         if let Some(a) = assignee {
-            if let Kind::Identifier { source: IdentifierSource::LocalVariable, source_node: Some(src), .. } = self.node(a).kind {
+            if let Kind::Identifier {
+                source: IdentifierSource::LocalVariable,
+                source_node: Some(src),
+                ..
+            } = self.node(a).kind
+            {
                 if let Kind::Variable { assignments, .. } = &mut self.p.tree[src].kind {
                     *assignments += 1;
                 }
             }
             self.reduce_expression(a, false);
         }
-        let (Some(a), Some(v)) = (assignee, value) else { return self.set_dt(expr, DataType::unknown()) };
+        let (Some(a), Some(v)) = (assignee, value) else {
+            return self.set_dt(expr, DataType::unknown());
+        };
         let assignee_type = self.dt(a);
         if assignee_type.is_constant {
             self.push_error("Cannot assign a new value to a constant.", a);
@@ -1617,7 +2002,8 @@ impl<'a> Analyzer<'a> {
         let mut compatible = true;
         let mut op_type = value_type.clone();
         if let (Some(bop), false) = (assign_op(operation), op_type.is_variant()) {
-            let (t, valid) = self.get_operation_type(op_name(bop), &assignee_type, Some(&value_type));
+            let (t, valid) =
+                self.get_operation_type(op_name(bop), &assignee_type, Some(&value_type));
             op_type = t;
             compatible = valid;
             if !assignee_is_variant && !compatible && !assigned_is_variant {
@@ -1632,7 +2018,11 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.set_dt(expr, op_type.clone());
-        if !assignee_is_variant && !(assignee_is_hard && !assigned_is_hard) && compatible && !op_type.is_variant() {
+        if !assignee_is_variant
+            && !(assignee_is_hard && !assigned_is_hard)
+            && compatible
+            && !op_type.is_variant()
+        {
             if !self.is_type_compatible(&assignee_type, &op_type, assignee_is_hard)
                 && assignee_is_hard
                 && !self.is_type_compatible(&op_type, &assignee_type, false)
@@ -1653,19 +2043,40 @@ impl<'a> Analyzer<'a> {
         {
             self.warn(v, "NARROWING_CONVERSION", vec![]);
         }
-        if let (Some(bop), Kind::Identifier { source: IdentifierSource::LocalVariable, source_node: Some(src), name, .. }) =
-            (assign_op(operation), &self.node(a).kind)
+        if let (
+            Some(bop),
+            Kind::Identifier {
+                source: IdentifierSource::LocalVariable,
+                source_node: Some(src),
+                name,
+                ..
+            },
+        ) = (assign_op(operation), &self.node(a).kind)
         {
             if let Kind::Variable { assignments: 1, .. } = self.node(*src).kind {
                 let name = name.clone();
-                self.warn(expr, "UNASSIGNED_VARIABLE_OP_ASSIGN", vec![name, op_name(bop).to_string()]);
+                self.warn(
+                    expr,
+                    "UNASSIGNED_VARIABLE_OP_ASSIGN",
+                    vec![name, op_name(bop).to_string()],
+                );
             }
         }
     }
 
-    fn reduce_type_test(&mut self, expr: NodeId, operand: Option<NodeId>, test_type: Option<NodeId>) {
-        self.set_dt(expr, DataType::builtin(VariantType::Bool, TypeSource::AnnotatedExplicit));
-        let (Some(o), Some(t)) = (operand, test_type) else { return };
+    fn reduce_type_test(
+        &mut self,
+        expr: NodeId,
+        operand: Option<NodeId>,
+        test_type: Option<NodeId>,
+    ) {
+        self.set_dt(
+            expr,
+            DataType::builtin(VariantType::Bool, TypeSource::AnnotatedExplicit),
+        );
+        let (Some(o), Some(t)) = (operand, test_type) else {
+            return;
+        };
         self.reduce_expression(o, false);
         let tt = self.resolve_datatype(t);
         let ot = self.dt(o);
@@ -1675,23 +2086,47 @@ impl<'a> Analyzer<'a> {
         if self.node(o).is_constant {
             if !self.is_type_compatible(&tt, &ot, false) {
                 self.push_error(
-                    format!("Expression is of type \"{}\" so it can't be of type \"{}\".", ot.to_string(), tt.to_string()),
+                    format!(
+                        "Expression is of type \"{}\" so it can't be of type \"{}\".",
+                        ot.to_string(),
+                        tt.to_string()
+                    ),
                     o,
                 );
             }
             return;
         }
-        if !self.is_type_compatible(&tt, &ot, false) && !self.is_type_compatible(&ot, &tt, false) && ot.is_hard_type() {
-            self.push_error(format!("Expression is of type \"{}\" so it can't be of type \"{}\".", ot.to_string(), tt.to_string()), o);
+        if !self.is_type_compatible(&tt, &ot, false)
+            && !self.is_type_compatible(&ot, &tt, false)
+            && ot.is_hard_type()
+        {
+            self.push_error(
+                format!(
+                    "Expression is of type \"{}\" so it can't be of type \"{}\".",
+                    ot.to_string(),
+                    tt.to_string()
+                ),
+                o,
+            );
         }
     }
 
-    fn reduce_call(&mut self, expr: NodeId, callee: Option<NodeId>, arguments: Vec<NodeId>, function_name: String, is_super: bool) {
+    fn reduce_call(
+        &mut self,
+        expr: NodeId,
+        callee: Option<NodeId>,
+        arguments: Vec<NodeId>,
+        function_name: String,
+        is_super: bool,
+    ) {
         for a in &arguments {
             self.reduce_expression(*a, false);
         }
         // `emit_signal("x")`, `connect("x", ...)`: implicit uses of a signal.
-        if matches!(function_name.as_str(), "emit_signal" | "connect" | "disconnect") {
+        if matches!(
+            function_name.as_str(),
+            "emit_signal" | "connect" | "disconnect"
+        ) {
             if let Some(first) = arguments.first() {
                 if let Some(s) = self.node(*first).reduced_value.as_str().map(str::to_string) {
                     self.count_member_usage(&s);
@@ -1700,27 +2135,57 @@ impl<'a> Analyzer<'a> {
         }
         let mut result = DataType::unknown();
         match callee.map(|c| (c, self.node(c).kind.clone())) {
-            Some((c, Kind::Identifier { name, source: IdentifierSource::Undefined, .. })) if !is_super => {
+            Some((
+                c,
+                Kind::Identifier {
+                    name,
+                    source: IdentifierSource::Undefined,
+                    ..
+                },
+            )) if !is_super => {
                 let member_found = self.class_member_exists(&name);
                 if !member_found {
                     if let Some(t) = VariantType::from_name(&name) {
                         result = DataType::builtin(t, TypeSource::AnnotatedExplicit);
                         // `Signal(self, "my_signal")` is an implicit use of the signal.
-                        if t == VariantType::Signal && arguments.len() >= 2 && matches!(self.node(arguments[0]).kind, Kind::SelfNode { .. }) {
-                            if let Some(s) = self.node(arguments[1]).reduced_value.as_str().map(str::to_string) {
+                        if t == VariantType::Signal
+                            && arguments.len() >= 2
+                            && matches!(self.node(arguments[0]).kind, Kind::SelfNode { .. })
+                        {
+                            if let Some(s) = self
+                                .node(arguments[1])
+                                .reduced_value
+                                .as_str()
+                                .map(str::to_string)
+                            {
                                 self.count_member_usage(&s);
                             }
                         }
-                    } else if let Some(ret) = self.e.utility_functions.get(&name).map(String::as_str).or(gdscript_function(&name)) {
+                    } else if let Some(ret) = self
+                        .e
+                        .utility_functions
+                        .get(&name)
+                        .map(String::as_str)
+                        .or(gdscript_function(&name))
+                    {
                         result = self.type_from_engine(ret);
                     }
                 }
-                if let Some(Member { kind: MemberKind::Function, node, .. }) =
-                    self.current_class.and_then(|cl| self.p.tree.class(cl).get_member(&name).cloned())
+                if let Some(Member {
+                    kind: MemberKind::Function,
+                    node,
+                    ..
+                }) = self
+                    .current_class
+                    .and_then(|cl| self.p.tree.class(cl).get_member(&name).cloned())
                 {
                     self.resolve_function_signature(node);
                     let t = self.dt(node);
-                    if !t.unknown && t.kind == TypeKind::Builtin && t.builtin_type != VariantType::Nil && t.is_hard_type() {
+                    if !t.unknown
+                        && t.kind == TypeKind::Builtin
+                        && t.builtin_type != VariantType::Nil
+                        && t.is_hard_type()
+                    {
                         result = t;
                     } else if !t.unknown && t.kind == TypeKind::Native {
                         result = t;
@@ -1744,7 +2209,14 @@ impl<'a> Analyzer<'a> {
                 }
                 let _ = c;
             }
-            Some((c, Kind::Subscript { base, index: Some(attr), is_attribute: true })) => {
+            Some((
+                c,
+                Kind::Subscript {
+                    base,
+                    index: Some(attr),
+                    is_attribute: true,
+                },
+            )) => {
                 if let Some(b) = base {
                     self.reduce_expression_ex(b, false, true);
                 }
@@ -1787,7 +2259,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn reduce_subscript(&mut self, expr: NodeId, base: Option<NodeId>, index: Option<NodeId>, is_attribute: bool) {
+    fn reduce_subscript(
+        &mut self,
+        expr: NodeId,
+        base: Option<NodeId>,
+        index: Option<NodeId>,
+        is_attribute: bool,
+    ) {
         if let Some(b) = base {
             self.reduce_expression_ex(b, false, true);
         }

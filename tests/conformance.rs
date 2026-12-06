@@ -9,11 +9,25 @@ const TESTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../gdsyntax/tests/godo
 #[test]
 fn godot_tests() {
     let root = Path::new(TESTS);
-    assert!(root.is_dir(), "{TESTS} is missing: gdsyntax must sit next to gdanalyzer");
+    assert!(
+        root.is_dir(),
+        "{TESTS} is missing: gdsyntax must sit next to gdanalyzer"
+    );
     let cases = conformance::run(root, "");
-    let false_errors: Vec<_> = cases.iter().filter(|c| c.false_error()).map(|c| c.path.display().to_string()).collect();
-    assert!(false_errors.is_empty(), "scripts Godot accepts were rejected: {false_errors:?}");
-    let panics: Vec<_> = cases.iter().filter(|c| c.actual == "PANIC\n").map(|c| c.path.display().to_string()).collect();
+    let false_errors: Vec<_> = cases
+        .iter()
+        .filter(|c| c.false_error())
+        .map(|c| c.path.display().to_string())
+        .collect();
+    assert!(
+        false_errors.is_empty(),
+        "scripts Godot accepts were rejected: {false_errors:?}"
+    );
+    let panics: Vec<_> = cases
+        .iter()
+        .filter(|c| c.actual == "PANIC\n")
+        .map(|c| c.path.display().to_string())
+        .collect();
     assert!(panics.is_empty(), "panics: {panics:?}");
     let exact = cases.iter().filter(|c| c.exact()).count();
     assert!(exact >= 414, "{exact}/{} exact, was 414", cases.len());
