@@ -292,6 +292,17 @@ fn can_convert_strict(from: VariantType, to: VariantType) -> bool {
     valid.contains(&from)
 }
 
+/// `Variant::can_convert`: the conversions of casts.
+fn can_convert(from: VariantType, to: VariantType) -> bool {
+    use VariantType::*;
+    match to {
+        _ if from == Nil => to == Object || to == Nil,
+        Bool | Int | Float if from == String => true,
+        String => from != Object,
+        _ => can_convert_strict(from, to),
+    }
+}
+
 /// The result of constant folding: a value, an invalid operation, or an
 /// operation the port can't evaluate yet.
 enum Eval {
@@ -2493,6 +2504,59 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// `reduce_cast`.
+    fn reduce_cast(&mut self, expr: NodeId, operand: Option<NodeId>, cast_type: Option<NodeId>) {
+        if let Some(o) = operand {
+            self.reduce_expression(o, false);
+        }
+        let Some(t) = cast_type else {
+            return self.set_dt(expr, DataType::unknown());
+        };
+        let ct = self.resolve_datatype(t);
+        self.set_dt(expr, ct.clone());
+        let Some(o) = operand else {
+            return;
+        };
+        if ct.unknown || !Self::checkable(&ct) {
+            return;
+        }
+        if self.node(o).is_constant {
+            self.update_const_expression(o, &ct, "cast", true);
+            if ct.is_variant() || self.dt(o).same_as(&ct) {
+                self.p.tree[expr].is_constant = true;
+                self.p.tree[expr].reduced_value = self.node(o).reduced_value.clone();
+            }
+        }
+        if ct.is_variant() {
+            return;
+        }
+        let ot = self.dt(o);
+        if ot.unknown || !Self::checkable(&ot) {
+            return;
+        }
+        if ot.is_variant() || !ot.is_hard_type() {
+            self.warn(expr, "UNSAFE_CAST", vec![ct.to_string()]);
+            return;
+        }
+        let valid = if (ot.builtin_type == VariantType::Int && ct.kind == TypeKind::Enum)
+            || (ot.kind == TypeKind::Enum && ct.builtin_type == VariantType::Int)
+        {
+            true
+        } else if ot.kind == TypeKind::Builtin && ct.kind == TypeKind::Builtin {
+            can_convert(ot.builtin_type, ct.builtin_type)
+        } else if ot.kind != TypeKind::Builtin && ct.kind != TypeKind::Builtin {
+            self.is_type_compatible(&ct, &ot, false) || self.is_type_compatible(&ot, &ct, false)
+        } else {
+            false
+        };
+        if !valid {
+            self.push_error(
+                format!("Invalid cast. Cannot convert from \"{ot}\" to \"{ct}\"."),
+                t,
+            );
+        }
+    }
+
     /// `resolve_return`.
     fn resolve_return(&mut self, stmt: NodeId, value: Option<NodeId>) {
         let expected = self.current_function.map(|f| self.dt(f));
@@ -2734,15 +2798,7 @@ impl<'a> Analyzer<'a> {
                 }
                 self.set_dt(expr, DataType::unknown());
             }
-            Kind::Cast { operand, cast_type } => {
-                if let Some(o) = operand {
-                    self.reduce_expression(o, false);
-                }
-                if let Some(t) = cast_type {
-                    self.resolve_datatype(t);
-                }
-                self.set_dt(expr, DataType::unknown());
-            }
+            Kind::Cast { operand, cast_type } => self.reduce_cast(expr, operand, cast_type),
             Kind::Preload { path, .. } => self.reduce_preload(expr, path),
             Kind::SelfNode { .. } => {
                 let t = self.current_class_instance_type();

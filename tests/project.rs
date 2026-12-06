@@ -337,3 +337,37 @@ fn enum_warnings() {
     assert!(out.contains("INT_AS_ENUM_WITHOUT_CAST"), "{out}");
     assert!(out.contains("INT_AS_ENUM_WITHOUT_MATCH"), "{out}");
 }
+
+#[test]
+fn casts() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc f(n: int, r: RefCounted, o: Object, v) -> void:\n\tprint(n as Array, n as Node, r as int, o as Node)\n\tvar s := \"1\" as int\n\tprint(s, v as int)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Invalid cast. Cannot convert from \"int\" to \"Array\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Invalid cast. Cannot convert from \"int\" to \"Node\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Invalid cast. Cannot convert from \"RefCounted\" to \"int\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot cast a value of type \"String\" as \"int\"."),
+        "{out}"
+    );
+    // A downcast between objects is valid.
+    assert!(!out.contains("\"Object\" to \"Node\""), "{out}");
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nenum E { A }\n\nfunc f(v) -> void:\n\tprint(v as int, 3 as E)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.contains("UNSAFE_CAST"), "{out}");
+    assert!(out.contains("INT_AS_ENUM_WITHOUT_MATCH"), "{out}");
+}
