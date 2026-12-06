@@ -38,9 +38,12 @@ project-level uses need script classes and inheritance first.
 1. Keep a pointer into gdsyntax's tree (`SyntaxNodePtr` or `TextRange`) in
    each node, for exact spans.
 2. Optimize the lowering: one walk per node, no repeated token searches.
-3. Carry on with the analyzer: calls and their arguments, enums,
-   subscripts, casts (script classes as types and inheritance from scripts
-   are done, within a `project::Project`).
+3. Carry on with the analyzer: native and built-in enums as types
+   (`Node.ProcessMode`, `Vector3.Axis`), constant arrays and dictionaries
+   (for constant subscripts), literal element types of typed arrays and
+   dictionaries, `await`, abstract classes and method overrides, `@export`
+   checks (script classes, calls, enums, subscripts, casts and returns are
+   done).
 4. Lower gdsyntax's `Error` nodes to *unknown* types, so that code being
    typed can be analyzed. This also reports a scope error placed before a
    syntax error first, as Godot does.
@@ -61,11 +64,19 @@ project-level uses need script classes and inheritance first.
   static context), attributes on objects and built-in values, literals,
   arrays, dictionaries (duplicate keys), binary, unary and ternary operators
   with constant folding, assignments and constants, type tests, preloads,
-  `self`, and the unused, shadowing (base scripts included), confusable,
-  narrowing, integer division, missing tool and unsafe property access
-  warnings.
+  `self`; calls (`reduce_call`, `validate_call_arg`) to script methods,
+  native and built-in methods, utility and GDScript functions and built-in
+  constructors, with their arity, argument types, return values and
+  static, abstract, virtual and `super` errors; script enums, named and
+  unnamed, as types and values (`Enum.VALUE`); returns
+  (`resolve_return`); casts (`reduce_cast`); subscripts with an index; and
+  the unused, shadowing (base scripts included), confusable, narrowing,
+  integer division, missing tool, unsafe property, method, call argument
+  and cast access, return value discarded, static called on instance,
+  missing await, unsafe void return and enum (`INT_AS_ENUM_*`,
+  `ENUM_VARIABLE_WITHOUT_DEFAULT`) warnings.
 
-Not ported yet: enums, calls and their arguments, subscripts, casts,
-`await`, lambdas' captures, `super`, abstract classes, `@export` checks,
-getters and setters, return checks, most `UNSAFE_*` warnings, autoloads
-as types, non-GDScript resources.
+Not ported yet: native and built-in enums as types, constant arrays and
+dictionaries, `await` types, lambdas' captures, abstract classes and
+override signatures, `@export` checks, getters and setters, some
+`UNSAFE_*` warnings, autoloads as types, non-GDScript resources.

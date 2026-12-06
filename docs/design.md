@@ -132,6 +132,10 @@ The comparison tool (`src/bin/lowering.rs`) is in the git history, at
   are not typed. `gdsyntax::project` has no API for the class map alone,
   so `Project::open` reads each script's `class_name` with
   `gdsyntax::project::parse_script`.
+- Enums of scripts are types; an enum with a value the port can't fold
+  (an operator it doesn't evaluate) is an unknown type. Constants hold
+  scalars and strings only, so constant arrays and dictionaries can't be
+  subscripted or folded.
 - The lowering is not optimized: over Godot's 543 test scripts, the whole
   check takes about 47 ms, of which gdsyntax 11 ms and the lowering about
   29 ms, as it walks rowan nodes repeatedly.
