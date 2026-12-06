@@ -43,7 +43,8 @@ struct Bounds {
     /// The end of a declaration or simple statement: Godot completes it
     /// before `end_statement()` reads its newline or semicolon.
     end_stmt: Ext,
-    /// From its first code token to its last.
+    /// From its first code token to its last, without the semicolons that
+    /// end statements.
     span: TextRange,
 }
 
@@ -321,7 +322,7 @@ impl Lowerer<'_> {
                     last_stmt = Some(t);
                 }
             }
-            if last_code.is_none() && is_code(&t) {
+            if last_code.is_none() && is_code(&t) && t.kind() != SEMICOLON {
                 last_code = Some(t);
             }
             if last_stmt.is_some() && last_code.is_some() {

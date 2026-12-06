@@ -101,7 +101,8 @@ byte-identical and how long it takes.
 
 Besides Godot's extents, each node keeps `span`, the exact bytes of the
 source it was lowered from: the range of that gdsyntax node or token without
-the comments, whitespace and newlines around it. `lower::lower` takes the
+the comments, whitespace, newlines and statement-ending semicolons around
+it. `lower::lower` takes the
 gdsyntax tree, which the caller keeps, and `covering_element(span)` finds
 the syntax node back: hover, rename and fixes need that link.
 

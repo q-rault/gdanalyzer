@@ -399,8 +399,8 @@ pub struct Node {
     pub end_line: i32,
     pub end_column: i32,
     /// The bytes of the source the node was lowered from: the range of
-    /// that gdsyntax node or token, without the comments, whitespace and
-    /// newlines around it (`syntax.root().covering_element(span)` finds it
+    /// that gdsyntax node or token, without the comments, whitespace,
+    /// newlines and statement-ending semicolons around it (`syntax.root().covering_element(span)` finds it
     /// back). Unlike the line and column extents above, which reproduce
     /// Godot's, it is exact: a binary operation spans its operands, a
     /// declaration its annotations on the same line, a parenthesized

@@ -229,6 +229,21 @@ fn spans_cover_what_the_node_was_lowered_from() {
     }
 }
 
+#[test]
+fn spans_end_before_semicolons() {
+    let source = "func f():\n\tvar a = 1; return a;\n";
+    let syntax = gdsyntax::parse(source);
+    let script = lower::lower(&syntax, "res://a.gd");
+    let nodes = &script.tree.nodes;
+    assert_eq!(
+        texts(source, nodes, |k| matches!(
+            k,
+            Kind::Variable { .. } | Kind::Return { .. } | Kind::Suite(_)
+        )),
+        ["var a = 1; return a", "var a = 1", "return a"]
+    );
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
