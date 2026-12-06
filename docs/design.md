@@ -122,8 +122,16 @@ The comparison tool (`src/bin/lowering.rs`) is in the git history, at
 
 - Only error-free scripts are lowered, so code being typed is not analyzed,
   and a scope error placed before a syntax error is not reported first.
-- Script classes are known by name only (`analyzer::set_global_classes`),
-  not as types; inheritance from scripts is not followed.
+- Script classes are types only within a project (`project::Project`):
+  analyzed alone, a script knows other scripts' `class_name`s by name
+  only (`analyzer::set_global_classes`), with unknown types. Within a
+  project, the scripts a script extends or preloads are analyzed on demand
+  and cached; in a dependency cycle, what comes from the script still
+  being analyzed has an unknown type, where Godot resolves it in stages.
+  Autoloads are names only, and non-GDScript resources (scenes, textures)
+  are not typed. `gdsyntax::project` has no API for the class map alone,
+  so `Project::open` reads each script's `class_name` with
+  `gdsyntax::project::parse_script`.
 - The lowering is not optimized: over Godot's 543 test scripts, the whole
   check takes about 47 ms, of which gdsyntax 11 ms and the lowering about
   29 ms, as it walks rowan nodes repeatedly.

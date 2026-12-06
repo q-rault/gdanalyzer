@@ -38,9 +38,9 @@ project-level uses need script classes and inheritance first.
 1. Keep a pointer into gdsyntax's tree (`SyntaxNodePtr` or `TextRange`) in
    each node, for exact spans.
 2. Optimize the lowering: one walk per node, no repeated token searches.
-3. Carry on with the analyzer: script classes as types and inheritance
-   from scripts first (from `gdsyntax::project`), then calls and their
-   arguments, enums, subscripts, casts.
+3. Carry on with the analyzer: calls and their arguments, enums,
+   subscripts, casts (script classes as types and inheritance from scripts
+   are done, within a `project::Project`).
 4. Lower gdsyntax's `Error` nodes to *unknown* types, so that code being
    typed can be analyzed. This also reports a scope error placed before a
    syntax error first, as Godot does.
@@ -49,15 +49,23 @@ project-level uses need script classes and inheritance first.
 
 - Parsing (gdsyntax plus the lowering): all of it; 4 of Godot's parser
   error tests still differ.
-- Analyzer, a first slice: declared and inferred types, built-in and native
-  type specifiers, identifiers (locals, members, members of native bases,
-  globals), literals, arrays, dictionaries (duplicate keys),
-  binary, unary and ternary operators with constant folding, assignments
-  and constants, type tests, and the unused, shadowing, confusable,
-  narrowing and integer division warnings. That is 18 of the analyzer's 203
-  errors and 22 of its 69 warnings.
+- Projects (`project::Project`): a folder or sources in memory; the
+  `class_name`s are types, and the scripts a script extends or preloads
+  are analyzed on demand, once, and cached, safe in dependency cycles.
+- Analyzer: declared and inferred types, built-in and native type
+  specifiers, script classes as types (global classes, inner classes,
+  preloaded scripts, `A.B` chains), class inheritance from native classes,
+  script paths, global classes, inner classes and preloaded constants,
+  member lookup through script inheritance chains then the native base
+  (`reduce_identifier_from_base`), identifiers (locals, members, globals,
+  static context), attributes on objects and built-in values, literals,
+  arrays, dictionaries (duplicate keys), binary, unary and ternary operators
+  with constant folding, assignments and constants, type tests, preloads,
+  `self`, and the unused, shadowing (base scripts included), confusable,
+  narrowing, integer division, missing tool and unsafe property access
+  warnings.
 
-Not ported yet: script classes as types, inheritance from scripts, enums,
-calls and their arguments, subscripts, casts, `await`, lambdas' captures,
-`super`, abstract classes, `@export` checks, getters and setters, return
-checks, the `UNSAFE_*` warnings.
+Not ported yet: enums, calls and their arguments, subscripts, casts,
+`await`, lambdas' captures, `super`, abstract classes, `@export` checks,
+getters and setters, return checks, most `UNSAFE_*` warnings, autoloads
+as types, non-GDScript resources.

@@ -64,18 +64,10 @@ impl Case {
 
 /// Run the tests under `root` whose path contains `filter`.
 pub fn run(root: &Path, filter: &str) -> Vec<Case> {
-    // Godot registers every `class_name` of the test project as a global class.
-    let mut globals = std::collections::HashSet::new();
-    for entry in walk(root) {
-        if entry.extension().is_some_and(|e| e == "gd") {
-            for line in std::fs::read_to_string(&entry).unwrap_or_default().lines() {
-                if let Some(rest) = line.strip_prefix("class_name ") {
-                    globals.insert(rest.split_whitespace().next().unwrap_or("").to_string());
-                }
-            }
-        }
-    }
-    crate::analyzer::set_global_classes(globals);
+    // The test scripts are one project, as Godot's test runner sees them:
+    // `res://` is `root`, and every `class_name` is a global class.
+    let project = crate::project::Project::open(root);
+    crate::analyzer::set_global_classes(project.class_names());
     let mut cases = Vec::new();
     for top in ["parser", "analyzer", "runtime"] {
         for entry in walk(&root.join(top)) {
@@ -87,10 +79,17 @@ pub fn run(root: &Path, filter: &str) -> Vec<Case> {
             let Ok(out) = std::fs::read_to_string(&out_path) else {
                 continue;
             };
-            let source = std::fs::read_to_string(&path).unwrap();
-            let actual = std::panic::catch_unwind(|| {
-                crate::check_like_godot_tests(&source, "res://test.gd")
-            })
+            let res = format!(
+                "res://{}",
+                entry
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+            let actual = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                project.check_like_godot_tests(&res).unwrap_or_default()
+            }))
             .unwrap_or_else(|_| "PANIC\n".into());
             cases.push(Case {
                 path: entry.strip_prefix(root).unwrap().to_path_buf(),

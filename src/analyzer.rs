@@ -15,10 +15,12 @@
 
 use crate::ast::*;
 use crate::engine::{Engine, engine};
+use crate::project::Project;
 use crate::script::ParsedScript;
 use crate::types::{DataType, TypeKind, TypeSource, VariantType};
 use crate::variant::Variant;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 static GLOBAL_CLASSES: OnceLock<HashSet<String>> = OnceLock::new();
@@ -59,19 +61,77 @@ fn gdscript_function(name: &str) -> Option<&'static str> {
         .map(|(_, r)| *r)
 }
 
+/// A class of this script (`script` is `None`) or of another script of the
+/// project, already analyzed.
 #[derive(Clone)]
-enum Base {
-    Native(String),
+struct ClassRef {
+    script: Option<Rc<ParsedScript>>,
+    id: NodeId,
+}
+
+impl ClassRef {
+    fn same(&self, other: &ClassRef) -> bool {
+        self.id == other.id
+            && match (&self.script, &other.script) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+/// One step of `get_class_node_current_scope_classes`: a class, or a base
+/// the port can't follow (its members are unknown).
+#[derive(Clone)]
+enum Scope {
+    Class(ClassRef),
     Unknown,
+}
+
+/// What `reduce_identifier_from_base` finds for a name.
+#[derive(Clone)]
+enum Lookup {
+    Found(Box<Hit>),
+    NotFound,
+    /// It may be a member of a base the port can't follow.
+    Unknown,
+}
+
+#[derive(Clone)]
+struct Hit {
+    kind: HitKind,
+    datatype: DataType,
+    /// The value of a constant, when known.
+    value: Option<Variant>,
+    is_static: bool,
+    /// The member's node, when it is a member of this script.
+    local_node: Option<NodeId>,
+    /// For a constant holding a script (`preload("a.gd")`), the script's
+    /// meta type, whatever the constant's declared type.
+    script_value: Option<DataType>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HitKind {
+    Member(MemberKind),
+    /// The class the identifier names itself.
+    OwnClass,
+    NativeProperty,
+    NativeMethod,
+    NativeSignal,
+    NativeConstant,
 }
 
 pub struct Analyzer<'a> {
     pub p: &'a mut ParsedScript,
     e: &'static Engine,
+    project: Option<&'a Project>,
     current_class: Option<NodeId>,
     current_function: Option<NodeId>,
     static_context: bool,
-    bases: HashMap<NodeId, Base>,
+    /// Classes whose inheritance is being resolved, or was.
+    inheritance_resolving: HashSet<NodeId>,
+    inheritance_resolved: HashSet<NodeId>,
     resolving: HashSet<NodeId>,
     resolved: HashSet<NodeId>,
     owner_class: HashMap<NodeId, NodeId>,
@@ -315,14 +375,18 @@ fn evaluate(e: &Engine, op: &str, a: &Variant, b: Option<&Variant>) -> Eval {
 }
 
 impl<'a> Analyzer<'a> {
+    /// An analyzer for a script alone: the project's `class_name`s are
+    /// names only (see [`set_global_classes`]), with unknown types.
     pub fn new(p: &'a mut ParsedScript) -> Self {
         Analyzer {
             p,
             e: engine(),
+            project: None,
             current_class: None,
             current_function: None,
             static_context: false,
-            bases: HashMap::new(),
+            inheritance_resolving: HashSet::new(),
+            inheritance_resolved: HashSet::new(),
             resolving: HashSet::new(),
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
@@ -330,9 +394,19 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// An analyzer for a script of a project: script classes are types,
+    /// and the scripts it extends or preloads are analyzed through
+    /// `project` (see [`Project::analyzed`]).
+    pub fn with_project(p: &'a mut ParsedScript, project: &'a Project) -> Self {
+        let mut a = Analyzer::new(p);
+        a.project = Some(project);
+        a
+    }
+
     pub fn analyze(&mut self) {
         let Some(head) = self.p.head else { return };
         self.collect_owners(head);
+        self.resolve_class_inheritance_recursive(head);
         self.resolve_class(head);
     }
 
@@ -394,8 +468,636 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn base_of(&self, class: NodeId) -> Base {
-        self.bases.get(&class).cloned().unwrap_or(Base::Unknown)
+    // ---- script classes ----
+
+    fn is_global_class(&self, name: &str) -> bool {
+        match self.project {
+            Some(p) => p.class_path(name).is_some(),
+            None => global_classes().contains(name),
+        }
+    }
+
+    fn is_autoload(&self, name: &str) -> bool {
+        self.project.is_some_and(|p| p.is_autoload(name))
+    }
+
+    /// The meta type of the head class of the script at `path`
+    /// (`get_depended_parser_for` then `head->get_datatype()`): this script's
+    /// own head, or another analyzed script's. Unknown when the script can't
+    /// be read or is being analyzed (a dependency cycle).
+    fn script_head_type(&mut self, path: &str) -> DataType {
+        if path == self.p.script_path {
+            let head = self.p.head();
+            self.resolve_class_inheritance(head);
+            return self.dt(head);
+        }
+        let Some(script) = self.project.and_then(|p| p.analyzed(path)) else {
+            return DataType::unknown();
+        };
+        match script.head {
+            Some(h) if script.tree[h].datatype.kind == TypeKind::Class => {
+                script.tree[h].datatype.clone()
+            }
+            _ => DataType::unknown(),
+        }
+    }
+
+    /// The meta type of a global class (`make_global_class_meta_type`).
+    fn global_class_meta_type(&mut self, name: &str) -> DataType {
+        match self.project.and_then(|p| p.class_path(name)) {
+            Some(path) => {
+                let path = path.to_string();
+                self.script_head_type(&path)
+            }
+            None => DataType::unknown(),
+        }
+    }
+
+    /// The class a `CLASS` type refers to.
+    fn class_ref(&self, t: &DataType) -> Option<ClassRef> {
+        if t.kind != TypeKind::Class || t.unknown {
+            return None;
+        }
+        let id = t.class_type?;
+        if t.script_path == self.p.script_path {
+            return Some(ClassRef { script: None, id });
+        }
+        let script = self.project?.analyzed(&t.script_path)?;
+        Some(ClassRef {
+            script: Some(script),
+            id,
+        })
+    }
+
+    fn tree_of<'b>(&'b self, c: &'b ClassRef) -> &'b Tree {
+        match &c.script {
+            Some(s) => &s.tree,
+            None => &self.p.tree,
+        }
+    }
+
+    fn class_data_of<'b>(&'b self, c: &'b ClassRef) -> &'b ClassData {
+        self.tree_of(c).class(c.id)
+    }
+
+    /// The meta type of a class of this script, once its inheritance is
+    /// resolved.
+    fn class_meta_type(&mut self, class: NodeId) -> DataType {
+        self.resolve_class_inheritance(class);
+        self.dt(class)
+    }
+
+    /// `type_from_metatype`.
+    fn type_from_metatype(t: &DataType) -> DataType {
+        let mut r = t.clone();
+        r.is_meta_type = false;
+        r.is_pseudo_type = false;
+        if t.kind == TypeKind::Enum {
+            r.builtin_type = VariantType::Int;
+        } else {
+            r.is_constant = false;
+        }
+        r
+    }
+
+    fn resolve_class_inheritance_recursive(&mut self, class: NodeId) {
+        self.resolve_class_inheritance(class);
+        let members = self.p.tree.class(class).members.clone();
+        for m in members {
+            if m.kind == MemberKind::Class {
+                self.resolve_class_inheritance_recursive(m.node);
+            }
+        }
+    }
+
+    /// `resolve_class_inheritance`: the class's base type, and its own meta
+    /// type. A base the port can't follow is an unknown type.
+    fn resolve_class_inheritance(&mut self, class: NodeId) {
+        if self.inheritance_resolved.contains(&class) {
+            return;
+        }
+        if !self.inheritance_resolving.insert(class) {
+            // Cyclic inheritance through the classes of this script: Godot
+            // reports it; stay silent.
+            return;
+        }
+        let prev_class = self.current_class.replace(class);
+        let (fqcn, class_name, extends_used, extends, extends_path) = {
+            let c = self.p.tree.class(class);
+            (
+                c.fqcn.clone(),
+                c.identifier.map(|i| self.name(i)).unwrap_or_default(),
+                c.extends_used,
+                c.extends.clone(),
+                c.extends_path.clone(),
+            )
+        };
+        let mut class_type = DataType {
+            kind: TypeKind::Class,
+            is_constant: true,
+            is_meta_type: true,
+            type_source: TypeSource::AnnotatedExplicit,
+            class_type: Some(class),
+            script_path: self.p.script_path.clone(),
+            builtin_type: VariantType::Object,
+            class_fqcn: fqcn,
+            class_name,
+            ..Default::default()
+        };
+        self.set_dt(class, class_type.clone());
+
+        let base = if !extends_used {
+            DataType::native("RefCounted", TypeSource::AnnotatedInferred)
+        } else {
+            self.resolve_extends(class, &extends, &extends_path)
+        };
+        if base.kind == TypeKind::Class
+            && let Some(base_ref) = self.class_ref(&base)
+            && self.inherits_from(&base_ref, class)
+        {
+            self.push_error("Cyclic inheritance.", class);
+            self.p.tree.class_mut(class).base_type = DataType::unknown();
+        } else {
+            class_type.native_type = if base.unknown {
+                String::new()
+            } else {
+                base.native_type.clone()
+            };
+            class_type.unknown = false;
+            self.p.tree.class_mut(class).base_type = base;
+            self.set_dt(class, class_type);
+        }
+        self.current_class = prev_class;
+        self.inheritance_resolving.remove(&class);
+        self.inheritance_resolved.insert(class);
+    }
+
+    /// Whether a class (or one of its bases) is `class` of this script.
+    fn inherits_from(&self, start: &ClassRef, class: NodeId) -> bool {
+        let mut c = Some(start.clone());
+        let mut steps = 0;
+        while let Some(cur) = c {
+            if cur.script.is_none() && cur.id == class {
+                return true;
+            }
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+            let base = self.class_data_of(&cur).base_type.clone();
+            c = self.class_ref(&base);
+        }
+        false
+    }
+
+    /// The base type named by `extends`.
+    fn resolve_extends(
+        &mut self,
+        class: NodeId,
+        extends: &[NodeId],
+        extends_path: &str,
+    ) -> DataType {
+        let mut base;
+        let mut index = 0;
+        if !extends_path.is_empty() {
+            let path = crate::project::resolve_path(&self.p.script_path, extends_path);
+            base = self.script_head_type(&path);
+            self.warn_missing_tool(class, &path);
+        } else {
+            let Some(&id) = extends.first() else {
+                return DataType::unknown();
+            };
+            index = 1;
+            let name = self.name(id);
+            if self.is_global_class(&name) {
+                base = self.global_class_meta_type(&name);
+                if let Some(path) = self.project.and_then(|p| p.class_path(&name)) {
+                    let path = path.to_string();
+                    self.warn_missing_tool(class, &path);
+                }
+            } else if self.is_autoload(&name) {
+                base = DataType::unknown();
+            } else if self.e.class_exists(&name) {
+                if self.e.singletons.contains(&name) {
+                    self.push_error(
+                        format!(
+                            "Cannot inherit native class \"{name}\" because it is an engine singleton."
+                        ),
+                        id,
+                    );
+                    return DataType::unknown();
+                }
+                base = DataType::native(&name, TypeSource::AnnotatedExplicit);
+            } else {
+                // Other classes of the script in scope.
+                let found = self.lookup_scope_type(
+                    ClassRef {
+                        script: None,
+                        id: class,
+                    },
+                    &name,
+                    id,
+                );
+                match found {
+                    Lookup::Found(hit) => match hit.kind {
+                        HitKind::Member(MemberKind::Class) | HitKind::OwnClass => {
+                            base = hit.datatype
+                        }
+                        HitKind::Member(MemberKind::Constant) => {
+                            if hit.datatype.unknown {
+                                return DataType::unknown();
+                            }
+                            if !matches!(hit.datatype.kind, TypeKind::Class | TypeKind::Script) {
+                                self.push_error(
+                                    format!(
+                                        "Constant \"{name}\" is not a preloaded script or class."
+                                    ),
+                                    id,
+                                );
+                                return DataType::unknown();
+                            }
+                            base = hit.datatype;
+                        }
+                        HitKind::Member(k) => {
+                            self.push_error(
+                                format!(
+                                    "Cannot use {} \"{name}\" in extends chain.",
+                                    crate::script::member_type_name(k)
+                                ),
+                                id,
+                            );
+                            return DataType::unknown();
+                        }
+                        _ => return DataType::unknown(),
+                    },
+                    Lookup::Unknown => return DataType::unknown(),
+                    Lookup::NotFound => {
+                        if self.project.is_none() {
+                            // Maybe a script class the port doesn't know.
+                            return DataType::unknown();
+                        }
+                        self.push_error(format!("Could not find base class \"{name}\"."), id);
+                        return DataType::unknown();
+                    }
+                }
+            }
+        }
+        for &id in &extends[index..] {
+            if base.unknown {
+                return DataType::unknown();
+            }
+            if base.kind != TypeKind::Class {
+                self.push_error(
+                    format!(
+                        "Cannot get nested types for extension from non-GDScript type \"{base}\"."
+                    ),
+                    id,
+                );
+                return DataType::unknown();
+            }
+            let name = self.name(id);
+            match self.lookup_in_class(&base, &name, true) {
+                Lookup::Found(hit) => {
+                    if hit.datatype.unknown {
+                        return DataType::unknown();
+                    }
+                    if !matches!(hit.datatype.kind, TypeKind::Class | TypeKind::Script) {
+                        self.push_error(
+                            format!("Identifier \"{name}\" is not a preloaded script or class."),
+                            id,
+                        );
+                        return DataType::unknown();
+                    }
+                    base = hit.datatype;
+                }
+                Lookup::NotFound => {
+                    self.push_error(format!("Could not find nested type \"{name}\"."), id);
+                    return DataType::unknown();
+                }
+                Lookup::Unknown => return DataType::unknown(),
+            }
+        }
+        base
+    }
+
+    /// `MISSING_TOOL`: a script that isn't `@tool` extending one that is.
+    fn warn_missing_tool(&mut self, class: NodeId, base_path: &str) {
+        let head = self.p.head();
+        if self.p.tree.class(head).is_tool || base_path == self.p.script_path {
+            return;
+        }
+        let base_is_tool = self
+            .project
+            .and_then(|p| p.analyzed(base_path))
+            .and_then(|s| s.head.map(|h| s.tree.class(h).is_tool))
+            .unwrap_or(false);
+        if base_is_tool {
+            self.warn(class, "MISSING_TOOL", vec![]);
+        }
+    }
+
+    /// `get_class_node_current_scope_classes`: the class, its bases (and
+    /// their outer classes), then its outer classes.
+    fn scope_classes(&self, start: ClassRef) -> Vec<Scope> {
+        let mut list: Vec<Scope> = Vec::new();
+        self.scope_classes_into(start, &mut list);
+        list
+    }
+
+    fn scope_classes_into(&self, c: ClassRef, list: &mut Vec<Scope>) {
+        if list
+            .iter()
+            .any(|s| matches!(s, Scope::Class(x) if x.same(&c)))
+            || list.len() > 256
+        {
+            return;
+        }
+        list.push(Scope::Class(c.clone()));
+        let data = self.class_data_of(&c);
+        let base = data.base_type.clone();
+        let outer = data.outer;
+        if base.unknown {
+            list.push(Scope::Unknown);
+        } else if base.kind == TypeKind::Class {
+            match self.class_ref(&base) {
+                Some(b) => self.scope_classes_into(b, list),
+                None => list.push(Scope::Unknown),
+            }
+        }
+        if let Some(o) = outer {
+            self.scope_classes_into(
+                ClassRef {
+                    script: c.script.clone(),
+                    id: o,
+                },
+                list,
+            );
+        }
+    }
+
+    /// The scope lookup of `resolve_datatype` and `resolve_class_inheritance`
+    /// for a name that may be a class: a class of the scope with that name,
+    /// or a member.
+    fn lookup_scope_type(&mut self, start: ClassRef, name: &str, _source: NodeId) -> Lookup {
+        for scope in self.scope_classes(start) {
+            let Scope::Class(c) = scope else {
+                return Lookup::Unknown;
+            };
+            let data = self.class_data_of(&c);
+            let own_name = data
+                .identifier
+                .map(|i| self.tree_of(&c).name_of(i))
+                .unwrap_or_default();
+            if own_name == name {
+                let dt = self.class_type_of(&c);
+                return Lookup::Found(Box::new(Hit {
+                    kind: HitKind::OwnClass,
+                    datatype: dt,
+                    value: None,
+                    is_static: true,
+                    local_node: c.script.is_none().then_some(c.id),
+                    script_value: None,
+                }));
+            }
+            if let Some(m) = data.get_member(name).cloned() {
+                return Lookup::Found(Box::new(self.member_hit(&c, &m)));
+            }
+        }
+        Lookup::NotFound
+    }
+
+    /// The meta type of a class, of this script or another.
+    fn class_type_of(&mut self, c: &ClassRef) -> DataType {
+        match &c.script {
+            None => self.class_meta_type(c.id),
+            Some(s) => s.tree[c.id].datatype.clone(),
+        }
+    }
+
+    /// A member of a class as `reduce_identifier_from_base` sees it: its
+    /// type resolved (members of this script are resolved on demand).
+    fn member_hit(&mut self, c: &ClassRef, m: &Member) -> Hit {
+        let local = c.script.is_none();
+        if local {
+            match m.kind {
+                MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
+                MemberKind::Function => self.resolve_function_signature(m.node),
+                MemberKind::Class => self.resolve_class_inheritance(m.node),
+                _ => {}
+            }
+        }
+        let tree = self.tree_of(c);
+        let node = &tree[m.node];
+        let mut value = None;
+        let mut script_value = None;
+        let mut is_static = false;
+        let datatype = match m.kind {
+            MemberKind::Variable => {
+                if let Kind::Variable { is_static: s, .. } = node.kind {
+                    is_static = s;
+                }
+                node.datatype.clone()
+            }
+            MemberKind::Constant => {
+                is_static = true;
+                let init = match &node.kind {
+                    Kind::Constant(a) => a.initializer,
+                    _ => None,
+                };
+                if let Some(i) = init {
+                    if tree[i].is_constant {
+                        value = Some(tree[i].reduced_value.clone());
+                    }
+                    let it = &tree[i].datatype;
+                    if it.kind == TypeKind::Class && it.is_meta_type && !it.unknown {
+                        script_value = Some(it.clone());
+                    }
+                }
+                node.datatype.clone()
+            }
+            MemberKind::Function => {
+                if let Kind::Function(f) = &node.kind {
+                    is_static = f.is_static;
+                }
+                let mut t = DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit);
+                t.is_constant = true;
+                t
+            }
+            MemberKind::Signal => {
+                let mut t = DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit);
+                t.is_constant = true;
+                t
+            }
+            MemberKind::Class => {
+                is_static = true;
+                node.datatype.clone()
+            }
+            MemberKind::Enum | MemberKind::EnumValue | MemberKind::Group => {
+                is_static = true;
+                let mut t = DataType::unknown();
+                t.is_constant = true;
+                t
+            }
+        };
+        let datatype = if datatype.is_set() || datatype.unknown {
+            datatype
+        } else {
+            DataType::unknown()
+        };
+        Hit {
+            kind: HitKind::Member(m.kind),
+            datatype,
+            value,
+            is_static,
+            local_node: local.then_some(m.node),
+            script_value,
+        }
+    }
+
+    /// `reduce_identifier_from_base` for a class or native base (`base` is
+    /// an instance or a meta type). `explicit` is false for a bare
+    /// identifier, looked up from the current class.
+    fn lookup_in_class(&mut self, base: &DataType, name: &str, explicit: bool) -> Lookup {
+        if base.unknown {
+            return Lookup::Unknown;
+        }
+        let is_constructor = base.is_meta_type && name == "new";
+        if base.kind == TypeKind::Class {
+            let Some(start) = self.class_ref(base) else {
+                return Lookup::Unknown;
+            };
+            let mut is_base = true;
+            let member_name = if is_constructor { "_init" } else { name };
+            for scope in self.scope_classes(start) {
+                let Scope::Class(c) = scope else {
+                    return Lookup::Unknown;
+                };
+                let data = self.class_data_of(&c);
+                if !explicit
+                    && data
+                        .identifier
+                        .is_some_and(|i| self.tree_of(&c).name_of(i) == name)
+                {
+                    let dt = self.class_type_of(&c);
+                    return Lookup::Found(Box::new(Hit {
+                        kind: HitKind::OwnClass,
+                        datatype: dt,
+                        value: None,
+                        is_static: true,
+                        local_node: None,
+                        script_value: None,
+                    }));
+                }
+                let member = data.get_member(member_name).cloned();
+                let base_class_is_class = data.base_type.kind == TypeKind::Class;
+                if let Some(m) = member {
+                    let found = match m.kind {
+                        MemberKind::Constant
+                        | MemberKind::EnumValue
+                        | MemberKind::Enum
+                        | MemberKind::Class => true,
+                        MemberKind::Variable => {
+                            is_base
+                                && (!base.is_meta_type
+                                    || matches!(
+                                        self.tree_of(&c)[m.node].kind,
+                                        Kind::Variable {
+                                            is_static: true,
+                                            ..
+                                        }
+                                    ))
+                        }
+                        MemberKind::Signal => is_base && !base.is_meta_type,
+                        MemberKind::Function => {
+                            is_base
+                                && (!base.is_meta_type
+                                    || is_constructor
+                                    || self.tree_of(&c).function(m.node).is_static)
+                        }
+                        MemberKind::Group => false,
+                    };
+                    if found {
+                        return Lookup::Found(Box::new(self.member_hit(&c, &m)));
+                    }
+                }
+                if is_base {
+                    is_base = base_class_is_class;
+                    if !is_base && explicit {
+                        break;
+                    }
+                }
+            }
+            if base.native_type.is_empty() {
+                return Lookup::Unknown;
+            }
+        }
+        if base.kind == TypeKind::Class || base.kind == TypeKind::Native {
+            let native = if is_constructor { "_init" } else { name };
+            return self.lookup_native(&base.native_type, native);
+        }
+        Lookup::Unknown
+    }
+
+    /// The native part of `reduce_identifier_from_base`.
+    fn lookup_native(&self, native: &str, name: &str) -> Lookup {
+        if !self.e.class_exists(native) {
+            return Lookup::Unknown;
+        }
+        let hit = |kind, datatype| {
+            Lookup::Found(Box::new(Hit {
+                kind,
+                datatype,
+                value: None,
+                is_static: false,
+                local_node: None,
+                script_value: None,
+            }))
+        };
+        if let Some(owner) =
+            self.native_has(native.to_string(), |i| i.properties.contains_key(name))
+        {
+            let t = self.type_from_engine(&self.e.classes[&owner].properties[name].0);
+            return hit(HitKind::NativeProperty, t);
+        }
+        if self
+            .native_has(native.to_string(), |i| i.methods.contains_key(name))
+            .is_some()
+        {
+            return hit(
+                HitKind::NativeMethod,
+                DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit),
+            );
+        }
+        if self
+            .native_has(native.to_string(), |i| i.signals.contains(name))
+            .is_some()
+        {
+            return hit(
+                HitKind::NativeSignal,
+                DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit),
+            );
+        }
+        if self
+            .native_has(native.to_string(), |i| {
+                i.constants.contains_key(name)
+                    || i.enums.contains(name)
+                    || i.enum_values.contains(name)
+            })
+            .is_some()
+        {
+            let mut t = DataType::unknown();
+            t.is_constant = true;
+            return hit(HitKind::NativeConstant, t);
+        }
+        Lookup::NotFound
+    }
+
+    /// The instance type of the current class (`self`).
+    fn current_class_instance_type(&mut self) -> DataType {
+        match self.current_class {
+            Some(c) => Self::type_from_metatype(&self.class_meta_type(c)),
+            None => DataType::unknown(),
+        }
     }
 
     /// A native class's member, walking up its parents.
@@ -436,26 +1138,7 @@ impl<'a> Analyzer<'a> {
         let prev_class = self.current_class.replace(class);
         let prev_function = self.current_function.take();
 
-        // `resolve_class_inheritance`, for native bases only.
-        let (extends, extends_path) = {
-            let c = self.p.tree.class(class);
-            (c.extends.clone(), c.extends_path.clone())
-        };
-        let base = if !extends_path.is_empty() {
-            Base::Unknown
-        } else if extends.is_empty() {
-            Base::Native("RefCounted".into())
-        } else if extends.len() == 1 {
-            let n = self.name(extends[0]);
-            if self.e.class_exists(&n) {
-                Base::Native(n)
-            } else {
-                Base::Unknown
-            }
-        } else {
-            Base::Unknown
-        };
-        self.bases.insert(class, base);
+        self.resolve_class_inheritance(class);
 
         let members = self.p.tree.class(class).members.clone();
         // Member annotations (`@abstract`...) are applied by the analyzer.
@@ -592,8 +1275,9 @@ impl<'a> Analyzer<'a> {
 
     // ---- types ----
 
-    /// `resolve_datatype` for type specifiers. Returns an unknown type for
-    /// what the port can't resolve yet (script classes, enums...).
+    /// `resolve_datatype` for type specifiers, as an instance type (Godot's
+    /// callers apply `type_from_metatype`). Returns an unknown type for what
+    /// the port can't resolve yet (enums...).
     fn resolve_datatype(&mut self, type_node: NodeId) -> DataType {
         let (chain, containers) = match &self.node(type_node).kind {
             Kind::Type {
@@ -603,9 +1287,6 @@ impl<'a> Analyzer<'a> {
             _ => return DataType::unknown(),
         };
         if chain.is_empty() {
-            return DataType::unknown();
-        }
-        if chain.len() > 1 {
             return DataType::unknown();
         }
         let first = chain[0];
@@ -625,6 +1306,9 @@ impl<'a> Analyzer<'a> {
             return DataType::unknown(); // Local types: not ported.
         }
         let mut result = if name == "Variant" {
+            if chain.len() > 1 {
+                return DataType::unknown();
+            }
             DataType {
                 kind: TypeKind::Variant,
                 type_source: TypeSource::AnnotatedExplicit,
@@ -633,24 +1317,128 @@ impl<'a> Analyzer<'a> {
         } else if name == "void" {
             DataType::builtin(VariantType::Nil, TypeSource::AnnotatedExplicit)
         } else if let Some(t) = VariantType::from_name(&name) {
+            if chain.len() > 1 {
+                return DataType::unknown(); // Built-in enums: not ported.
+            }
             DataType::builtin(t, TypeSource::AnnotatedExplicit)
-        } else if name == "Object"
-            || (self.e.class_exists(&name) && !self.class_member_exists(&name))
-        {
+        } else if name == "Object" || self.e.class_exists(&name) {
             DataType::native(&name, TypeSource::AnnotatedExplicit)
-        } else if self.class_member_exists(&name)
-            || global_classes().contains(&name)
+        } else if self.is_global_class(&name) {
+            self.global_class_meta_type(&name)
+        } else if self.is_autoload(&name)
+            || self.native_enum_in_current_class(&name)
             || self.e.global_enums.contains(&name)
-            || self.e.class_exists(&name)
         {
+            // Autoloads and enums: not ported.
             return DataType::unknown();
         } else {
-            self.push_error(
-                format!("Could not find type \"{name}\" in the current scope."),
+            let Some(current) = self.current_class else {
+                return DataType::unknown();
+            };
+            match self.lookup_scope_type(
+                ClassRef {
+                    script: None,
+                    id: current,
+                },
+                &name,
                 type_node,
-            );
-            return DataType::unknown();
+            ) {
+                Lookup::Found(hit) => match hit.kind {
+                    HitKind::OwnClass | HitKind::Member(MemberKind::Class) => hit.datatype,
+                    HitKind::Member(MemberKind::Enum) => return DataType::unknown(),
+                    HitKind::Member(MemberKind::Constant) if hit.datatype.is_meta_type => {
+                        hit.datatype
+                    }
+                    HitKind::Member(MemberKind::Constant) if hit.script_value.is_some() => {
+                        hit.script_value.unwrap()
+                    }
+                    HitKind::Member(MemberKind::Constant) if hit.datatype.unknown => {
+                        return DataType::unknown();
+                    }
+                    HitKind::Member(k) => {
+                        if hit.datatype.unknown && k == MemberKind::Constant {
+                            return DataType::unknown();
+                        }
+                        self.push_error(
+                            format!(
+                                "\"{name}\" is a {} but does not contain a type.",
+                                crate::script::member_type_name(k)
+                            ),
+                            type_node,
+                        );
+                        return DataType::unknown();
+                    }
+                    _ => return DataType::unknown(),
+                },
+                Lookup::Unknown => return DataType::unknown(),
+                Lookup::NotFound => {
+                    self.push_error(
+                        format!("Could not find type \"{name}\" in the current scope."),
+                        type_node,
+                    );
+                    return DataType::unknown();
+                }
+            }
         };
+        if result.unknown {
+            return DataType::unknown();
+        }
+        if chain.len() > 1 {
+            match result.kind {
+                TypeKind::Class => {
+                    for &link in &chain[1..] {
+                        let link_name = self.name(link);
+                        let base = result.clone();
+                        match self.lookup_in_class(&base, &link_name, true) {
+                            Lookup::Found(hit) => {
+                                if hit.datatype.unknown {
+                                    return DataType::unknown();
+                                }
+                                if !hit.datatype.is_meta_type {
+                                    self.push_error(
+                                        format!(
+                                            "Member \"{link_name}\" under base \"{base}\" is not a valid type."
+                                        ),
+                                        chain[1],
+                                    );
+                                    return DataType::unknown();
+                                }
+                                result = hit.datatype;
+                            }
+                            Lookup::NotFound => {
+                                self.push_error(
+                                    format!(
+                                        "Could not find type \"{link_name}\" under base \"{base}\"."
+                                    ),
+                                    chain[1],
+                                );
+                                return DataType::unknown();
+                            }
+                            Lookup::Unknown => return DataType::unknown(),
+                        }
+                    }
+                }
+                TypeKind::Native => {
+                    let link_name = self.name(chain[1]);
+                    if self
+                        .native_has(result.native_type.clone(), |i| i.enums.contains(&link_name))
+                        .is_some()
+                    {
+                        return DataType::unknown(); // Native enums: not ported.
+                    }
+                    self.push_error(
+                        format!("Could not find type \"{link_name}\" in \"{name}\"."),
+                        chain[1],
+                    );
+                    return DataType::unknown();
+                }
+                _ => return DataType::unknown(),
+            }
+        }
+        if result.kind == TypeKind::Class {
+            result = Self::type_from_metatype(&result);
+            result.type_source = TypeSource::AnnotatedExplicit;
+        }
         if !containers.is_empty() {
             if result.kind != TypeKind::Builtin {
                 return DataType::unknown();
@@ -672,31 +1460,65 @@ impl<'a> Analyzer<'a> {
         result
     }
 
-    /// Whether a name is a member of the current class, of its outer
-    /// classes, or could be one of a base the port doesn't know.
+    /// `ClassDB::has_enum(current_class->base_type.native_type, name)`.
+    fn native_enum_in_current_class(&self, name: &str) -> bool {
+        let Some(c) = self.current_class else {
+            return false;
+        };
+        let native = self.dt(c).native_type;
+        !native.is_empty()
+            && self
+                .native_has(native, |i| i.enums.contains(name))
+                .is_some()
+    }
+
+    /// Whether a name may be a member of the current class's scope (its
+    /// classes, bases and outer classes), or of a base the port can't
+    /// follow.
     fn class_member_exists(&self, name: &str) -> bool {
-        let mut c = self.current_class;
-        while let Some(class) = c {
-            let data = self.p.tree.class(class);
-            if data.has_member(name) {
+        let Some(current) = self.current_class else {
+            return false;
+        };
+        for scope in self.scope_classes(ClassRef {
+            script: None,
+            id: current,
+        }) {
+            let Scope::Class(c) = scope else {
+                return true;
+            };
+            if self.class_data_of(&c).has_member(name) {
                 return true;
             }
-            match self.base_of(class) {
-                Base::Unknown => return true,
-                Base::Native(n) => {
-                    if self
-                        .native_has(n, |i| {
-                            i.enums.contains(name) || i.constants.contains_key(name)
-                        })
-                        .is_some()
-                    {
-                        return true;
-                    }
-                }
-            }
-            c = data.outer;
         }
-        false
+        let native = self.dt(current).native_type;
+        !native.is_empty()
+            && self
+                .native_has(native, |i| {
+                    i.enums.contains(name) || i.constants.contains_key(name)
+                })
+                .is_some()
+    }
+
+    /// Whether `class`'s chain of script classes reaches `target` (by fully
+    /// qualified name). `None` when a base can't be followed.
+    fn class_chain_contains(&self, source: &DataType, target: &DataType) -> Option<bool> {
+        let mut t = source.clone();
+        for _ in 0..64 {
+            if t.unknown {
+                return None;
+            }
+            if t.kind != TypeKind::Class {
+                return Some(false);
+            }
+            if (t.class_type == target.class_type && t.script_path == target.script_path)
+                || (!t.class_fqcn.is_empty() && t.class_fqcn == target.class_fqcn)
+            {
+                return Some(true);
+            }
+            let c = self.class_ref(&t)?;
+            t = self.class_data_of(&c).base_type.clone();
+        }
+        None
     }
 
     fn is_type_compatible(&self, target: &DataType, source: &DataType, implicit: bool) -> bool {
@@ -737,15 +1559,56 @@ impl<'a> Analyzer<'a> {
         if source.kind == TypeKind::Builtin && source.builtin_type == VariantType::Nil {
             return true;
         }
-        if target.kind == TypeKind::Native && source.kind == TypeKind::Native {
-            return self
-                .e
-                .is_parent_class(&source.native_type, &target.native_type);
+        if target.unknown || source.unknown {
+            return true;
         }
-        if target.kind == TypeKind::Native && source.kind == TypeKind::Builtin {
-            return false;
+        // `check_type_compatibility` for objects.
+        let src_native = match source.kind {
+            TypeKind::Native => {
+                if target.kind != TypeKind::Native {
+                    return false;
+                }
+                if source.is_meta_type {
+                    "GDScriptNativeClass".to_string()
+                } else {
+                    source.native_type.clone()
+                }
+            }
+            TypeKind::Class => {
+                if source.is_meta_type {
+                    "GDScript".to_string()
+                } else {
+                    source.native_type.clone()
+                }
+            }
+            TypeKind::Builtin => {
+                return target.kind != TypeKind::Native && target.kind != TypeKind::Class;
+            }
+            _ => return true,
+        };
+        match target.kind {
+            TypeKind::Native => {
+                if src_native.is_empty() {
+                    return true; // A base the port can't follow.
+                }
+                let target_native = if target.is_meta_type {
+                    "GDScriptNativeClass"
+                } else {
+                    target.native_type.as_str()
+                };
+                self.e.is_parent_class(&src_native, target_native)
+            }
+            TypeKind::Class => {
+                if target.is_meta_type {
+                    return self.e.is_parent_class(&src_native, "GDScript");
+                }
+                if source.kind != TypeKind::Class || source.is_meta_type {
+                    return false;
+                }
+                self.class_chain_contains(source, target).unwrap_or(true)
+            }
+            _ => true,
         }
-        true
     }
 
     /// Whether a compatibility check can be trusted for these types.
@@ -753,9 +1616,18 @@ impl<'a> Analyzer<'a> {
         !t.unknown
             && matches!(
                 t.kind,
-                TypeKind::Builtin | TypeKind::Native | TypeKind::Variant
+                TypeKind::Builtin | TypeKind::Native | TypeKind::Variant | TypeKind::Class
             )
-            && t.container_element_types.iter().all(|c| !c.unknown)
+            && t.container_element_types.iter().all(Self::checkable)
+    }
+
+    /// An object type (native or script class): operators on objects aren't
+    /// in the engine data.
+    fn is_object(t: &DataType) -> bool {
+        matches!(
+            t.kind,
+            TypeKind::Native | TypeKind::Class | TypeKind::Script
+        )
     }
 
     fn get_operation_type(&self, op: &str, a: &DataType, b: Option<&DataType>) -> (DataType, bool) {
@@ -1021,9 +1893,15 @@ impl<'a> Analyzer<'a> {
             Some("built-in function".to_string())
         } else if self.e.class_exists(&name) {
             Some("native class".to_string())
-        } else if global_classes().contains(&name) {
-            // The file the class is in isn't known here.
-            return;
+        } else if self.is_global_class(&name) {
+            match self.project.and_then(|p| p.class_path(&name)) {
+                Some(path) => Some(format!(
+                    "global class defined in \"{}\"",
+                    path.rsplit('/').next().unwrap_or(path)
+                )),
+                // The file the class is in isn't known here.
+                None => return,
+            }
         } else if VariantType::from_name(&name).is_some() || name == "Object" {
             Some("built-in type".to_string())
         } else {
@@ -1070,7 +1948,43 @@ impl<'a> Analyzer<'a> {
                 return;
             }
         }
-        if let Base::Native(mut native) = self.base_of(class) {
+        if in_local_scope {
+            // Members of the script bases.
+            let mut base = self.p.tree.class(class).base_type.clone();
+            for _ in 0..64 {
+                let Some(c) = self.class_ref(&base) else {
+                    break;
+                };
+                let data = self.class_data_of(&c);
+                if let Some(m) = data.get_member(&name) {
+                    let tree = self.tree_of(&c);
+                    let line = match &m.enum_value {
+                        Some(ev) => ev.line,
+                        None => tree[m.node].start_line,
+                    };
+                    let class_name = match data.identifier {
+                        Some(i) if data.outer.is_none() => tree.name_of(i),
+                        _ => data.fqcn.clone(),
+                    };
+                    let what = crate::script::member_type_name(m.kind).to_string();
+                    self.warn(
+                        identifier,
+                        "SHADOWED_VARIABLE_BASE_CLASS",
+                        vec![
+                            context.to_string(),
+                            name,
+                            what,
+                            line.to_string(),
+                            class_name,
+                        ],
+                    );
+                    return;
+                }
+                base = data.base_type.clone();
+            }
+        }
+        let mut native = self.dt(class).native_type;
+        if !native.is_empty() {
             while let Some(info) = self.e.classes.get(&native) {
                 let what = if info.methods.contains_key(&name) {
                     "method"
@@ -1454,14 +2368,37 @@ impl<'a> Analyzer<'a> {
                 }
                 self.set_dt(expr, DataType::unknown());
             }
-            Kind::Preload { path, .. } => {
-                if let Some(p) = path {
-                    self.reduce_expression(p, false);
-                }
-                self.set_dt(expr, DataType::unknown());
+            Kind::Preload { path, .. } => self.reduce_preload(expr, path),
+            Kind::SelfNode { .. } => {
+                let t = self.current_class_instance_type();
+                self.set_dt(expr, t);
             }
-            Kind::SelfNode { .. } | Kind::GetNode { .. } => self.set_dt(expr, DataType::unknown()),
+            Kind::GetNode { .. } => self.set_dt(expr, DataType::unknown()),
             _ => self.set_dt(expr, DataType::unknown()),
+        }
+    }
+
+    /// `reduce_preload`: a preloaded script is its class's meta type; other
+    /// resources aren't typed yet.
+    fn reduce_preload(&mut self, expr: NodeId, path: Option<NodeId>) {
+        self.set_dt(expr, DataType::unknown());
+        let Some(p) = path else { return };
+        self.reduce_expression(p, false);
+        let Some(value) = self
+            .node(p)
+            .is_constant
+            .then(|| self.node(p).reduced_value.as_str().map(str::to_string))
+            .flatten()
+        else {
+            return;
+        };
+        let resolved = crate::project::resolve_path(&self.p.script_path, &value);
+        if let Kind::Preload { resolved_path, .. } = &mut self.p.tree[expr].kind {
+            *resolved_path = resolved.clone();
+        }
+        if resolved.ends_with(".gd") && (self.project.is_some() || resolved == self.p.script_path) {
+            let t = self.script_head_type(&resolved);
+            self.set_dt(expr, t);
         }
     }
 
@@ -1543,10 +2480,20 @@ impl<'a> Analyzer<'a> {
             }
             return;
         }
-        if self.e.class_exists(&name)
-            || global_classes().contains(&name)
-            || self.e.global_enums.contains(&name)
-        {
+        if self.e.class_exists(&name) {
+            // `make_native_meta_type`.
+            let mut t = DataType::native(&name, TypeSource::AnnotatedExplicit);
+            t.is_constant = true;
+            t.is_meta_type = true;
+            self.set_dt(id, t);
+            return;
+        }
+        if self.is_global_class(&name) {
+            let t = self.global_class_meta_type(&name);
+            self.set_dt(id, t);
+            return;
+        }
+        if self.is_autoload(&name) || self.e.global_enums.contains(&name) {
             self.set_dt(id, DataType::unknown());
             return;
         }
@@ -1585,127 +2532,104 @@ impl<'a> Analyzer<'a> {
         self.set_dt(id, DataType::unknown());
     }
 
-    /// `reduce_identifier_from_base` on the current class, its bases and
-    /// outer classes. Returns whether the name was found (or may exist in a
-    /// base the port doesn't know).
+    /// `reduce_identifier_from_base` from the current class: its members,
+    /// its bases' and its outer classes'. Returns whether the name was found
+    /// (or may be a member of a base the port can't follow).
     fn reduce_identifier_from_classes(&mut self, id: NodeId, name: &str) -> bool {
-        let mut class = self.current_class;
-        let mut is_current = true;
-        while let Some(c) = class {
-            if let Some(m) = self.p.tree.class(c).get_member(name).cloned() {
-                match m.kind {
-                    MemberKind::Variable => {
-                        if let Kind::Variable { a, .. } = &mut self.p.tree[m.node].kind {
-                            a.usages += 1;
-                        }
-                        if is_current {
-                            self.resolve_member(m.node);
-                            let t = self.dt(m.node);
-                            self.set_dt(id, t);
-                        } else {
-                            self.set_dt(id, DataType::unknown());
-                        }
-                    }
-                    MemberKind::Constant => {
-                        self.resolve_member(m.node);
-                        let mut t = self.dt(m.node);
-                        if !t.unknown {
-                            self.enum_refs.insert(id);
-                        }
-                        let init = self.assignable(m.node).and_then(|a| a.initializer);
-                        match init {
-                            Some(i) if self.node(i).is_constant && !t.unknown => {
-                                self.p.tree[id].is_constant = true;
-                                self.p.tree[id].reduced_value = self.node(i).reduced_value.clone();
-                            }
-                            _ => t.unknown = true,
-                        }
-                        self.set_dt(id, t);
-                    }
-                    MemberKind::Signal => {
-                        if let Kind::Signal { usages, .. } = &mut self.p.tree[m.node].kind {
-                            *usages += 1;
-                        }
-                        let mut t =
-                            DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit);
-                        t.is_constant = true;
-                        self.set_dt(id, t);
-                    }
-                    MemberKind::Function => {
-                        // `make_callable_type`
-                        let mut t =
-                            DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit);
-                        t.is_constant = true;
-                        self.set_dt(id, t);
-                    }
-                    MemberKind::Enum | MemberKind::EnumValue => {
-                        // Enums aren't typed yet, but they are constants.
-                        let mut t = DataType::unknown();
-                        t.is_constant = true;
-                        self.set_dt(id, t);
-                        self.enum_refs.insert(id);
-                    }
-                    _ => self.set_dt(id, DataType::unknown()),
-                }
+        let base = self.current_class_instance_type();
+        if base.unknown && self.current_class.is_none() {
+            return false;
+        }
+        let hit = match self.lookup_in_class(&base, name, false) {
+            Lookup::Found(hit) => hit,
+            Lookup::NotFound => return false,
+            Lookup::Unknown => {
+                self.set_dt(id, DataType::unknown());
                 return true;
             }
-            match self.base_of(c) {
-                Base::Unknown => {
-                    self.set_dt(id, DataType::unknown());
-                    return true;
+        };
+        self.apply_hit(id, &hit);
+        // Instance members from a static context.
+        let source_type = match hit.kind {
+            HitKind::Member(MemberKind::Variable) | HitKind::NativeProperty if !hit.is_static => {
+                Some("non-static variable")
+            }
+            HitKind::Member(MemberKind::Function) if !hit.is_static => Some("non-static function"),
+            HitKind::Member(MemberKind::Signal) => Some("signal"),
+            _ => None,
+        };
+        if self.static_context
+            && let Some(source_type) = source_type
+        {
+            let msg = match self.static_function_name() {
+                Some(f) => format!(
+                    "Cannot access {source_type} \"{name}\" from the static function \"{f}()\"."
+                ),
+                None => format!(
+                    "Cannot access {source_type} \"{name}\" from a static variable initializer."
+                ),
+            };
+            self.push_error(msg, id);
+        }
+        true
+    }
+
+    /// The function above any lambda, in a static context.
+    fn static_function_name(&self) -> Option<String> {
+        let mut f = self.current_function?;
+        while let Some(lambda) = self.p.tree.function(f).source_lambda {
+            match &self.node(lambda).kind {
+                Kind::Lambda {
+                    parent_function: Some(p),
+                    ..
+                } => f = *p,
+                _ => return None,
+            }
+        }
+        Some(self.function_visible_name(f))
+    }
+
+    /// Gives an identifier (or attribute) the type of the member it names.
+    fn apply_hit(&mut self, id: NodeId, hit: &Hit) {
+        let mut t = hit.datatype.clone();
+        match hit.kind {
+            HitKind::Member(MemberKind::Variable) => {
+                if let Some(n) = hit.local_node
+                    && let Kind::Variable { a, .. } = &mut self.p.tree[n].kind
+                {
+                    a.usages += 1;
                 }
-                Base::Native(n) => {
-                    let e = self.e;
-                    if let Some(owner) =
-                        self.native_has(n.clone(), |i| i.properties.contains_key(name))
-                    {
-                        let t = if is_current {
-                            self.type_from_engine(&e.classes[&owner].properties[name])
-                        } else {
-                            DataType::unknown()
-                        };
-                        self.set_dt(id, t);
-                        return true;
-                    }
-                    if self
-                        .native_has(n.clone(), |i| i.methods.contains_key(name))
-                        .is_some()
-                    {
-                        self.set_dt(
-                            id,
-                            DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit),
-                        );
-                        return true;
-                    }
-                    if self
-                        .native_has(n.clone(), |i| i.signals.contains(name))
-                        .is_some()
-                    {
-                        self.set_dt(
-                            id,
-                            DataType::builtin(VariantType::Signal, TypeSource::AnnotatedExplicit),
-                        );
-                        return true;
-                    }
-                    if self
-                        .native_has(n, |i| {
-                            i.constants.contains_key(name)
-                                || i.enums.contains(name)
-                                || i.enum_values.contains(name)
-                        })
-                        .is_some()
-                    {
-                        self.set_dt(id, DataType::unknown());
-                        return true;
+            }
+            HitKind::Member(MemberKind::Signal) => {
+                if let Some(n) = hit.local_node
+                    && let Kind::Signal { usages, .. } = &mut self.p.tree[n].kind
+                {
+                    *usages += 1;
+                }
+            }
+            HitKind::Member(MemberKind::Constant) => {
+                if t.unknown || hit.script_value.is_some() || t.is_meta_type {
+                    // A preloaded script: a constant without a value here.
+                } else {
+                    self.enum_refs.insert(id);
+                    match &hit.value {
+                        Some(v) => {
+                            self.p.tree[id].is_constant = true;
+                            self.p.tree[id].reduced_value = v.clone();
+                        }
+                        None => t.unknown = true,
                     }
                 }
             }
-            // Inner classes see their outer classes' members (constants,
-            // static members, classes...): the port doesn't type those yet.
-            class = self.p.tree.class(c).outer;
-            is_current = false;
+            HitKind::Member(MemberKind::Enum | MemberKind::EnumValue) | HitKind::NativeConstant => {
+                // Enums aren't typed yet, but they are constants.
+                t = DataType::unknown();
+                t.is_constant = true;
+                self.enum_refs.insert(id);
+            }
+            _ => {}
         }
-        false
+        self.set_dt(id, t);
     }
 
     fn reduce_binary_op(
@@ -1727,8 +2651,8 @@ impl<'a> Analyzer<'a> {
             || rt.unknown
             || !Self::checkable(&lt)
             || !Self::checkable(&rt)
-            || lt.kind == TypeKind::Native
-            || rt.kind == TypeKind::Native
+            || Self::is_object(&lt)
+            || Self::is_object(&rt)
         {
             return self.set_dt(expr, DataType::unknown());
         }
@@ -1807,7 +2731,7 @@ impl<'a> Analyzer<'a> {
         };
         self.reduce_expression(o, false);
         let t = self.dt(o);
-        if t.unknown || !Self::checkable(&t) || t.kind == TypeKind::Native {
+        if t.unknown || !Self::checkable(&t) || Self::is_object(&t) {
             return self.set_dt(expr, DataType::unknown());
         }
         let name = unary_name(op);
@@ -2148,7 +3072,7 @@ impl<'a> Analyzer<'a> {
                         .e
                         .utility_functions
                         .get(&name)
-                        .map(String::as_str)
+                        .map(|m| m.ret.as_str())
                         .or(gdscript_function(&name))
                     {
                         result = self.type_from_engine(ret);
@@ -2207,9 +3131,9 @@ impl<'a> Analyzer<'a> {
                         && bt.is_hard_type()
                         && bt.kind == TypeKind::Builtin
                         && let Some(info) = self.e.builtins.get(bt.builtin_type.name())
-                        && let Some((ret, _)) = info.methods.get(&name)
+                        && let Some(m) = info.methods.get(&name)
                     {
-                        result = self.type_from_engine(ret);
+                        result = self.type_from_engine(&m.ret);
                     }
                 }
                 self.set_dt(c, DataType::unknown());
@@ -2239,6 +3163,106 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// The attribute part of `reduce_subscript`: `base.name`.
+    fn reduce_attribute(
+        &mut self,
+        expr: NodeId,
+        base: NodeId,
+        attr: NodeId,
+        name: &str,
+    ) -> DataType {
+        let bt = self.dt(base);
+        if bt.unknown {
+            return DataType::unknown();
+        }
+        if bt.is_variant() || !bt.is_hard_type() {
+            return DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            };
+        }
+        let variant = DataType {
+            kind: TypeKind::Variant,
+            ..Default::default()
+        };
+        match bt.kind {
+            TypeKind::Builtin => {
+                if bt.is_meta_type {
+                    return DataType::unknown(); // Built-in constants and enums: not ported.
+                }
+                match bt.builtin_type {
+                    VariantType::Nil => {
+                        self.push_error(
+                            format!("Cannot get property \"{name}\" on a null object."),
+                            attr,
+                        );
+                        return variant;
+                    }
+                    VariantType::Dictionary => return DataType::unknown(),
+                    _ => {}
+                }
+                let Some(info) = self.e.builtins.get(bt.builtin_type.name()) else {
+                    return DataType::unknown();
+                };
+                if let Some(t) = info.members.get(name) {
+                    let t = t.clone();
+                    let mut t = self.type_from_engine(&t);
+                    t.is_constant = false;
+                    return t;
+                }
+                if info.methods.contains_key(name) {
+                    let mut t =
+                        DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit);
+                    t.is_constant = true;
+                    return t;
+                }
+                self.push_error(
+                    format!("Cannot find member \"{name}\" in base \"{bt}\"."),
+                    attr,
+                );
+                variant
+            }
+            TypeKind::Native | TypeKind::Class if bt.is_meta_type && name == "new" => {
+                // The constructor, as a callable.
+                let mut t = DataType::builtin(VariantType::Callable, TypeSource::AnnotatedExplicit);
+                t.is_constant = true;
+                t
+            }
+            TypeKind::Native | TypeKind::Class => match self.lookup_in_class(&bt, name, true) {
+                Lookup::Found(hit) => {
+                    self.apply_hit(attr, &hit);
+                    let t = self.dt(attr);
+                    if self.node(attr).is_constant {
+                        self.p.tree[expr].is_constant = true;
+                        self.p.tree[expr].reduced_value = self.node(attr).reduced_value.clone();
+                        if self.enum_refs.contains(&attr) {
+                            self.enum_refs.insert(expr);
+                        }
+                    }
+                    t
+                }
+                Lookup::NotFound => {
+                    if !bt.is_meta_type || !bt.is_constant {
+                        self.warn(
+                            expr,
+                            "UNSAFE_PROPERTY_ACCESS",
+                            vec![name.to_string(), bt.to_string()],
+                        );
+                    } else {
+                        let shown = Self::type_from_metatype(&bt);
+                        self.push_error(
+                            format!("Cannot find member \"{name}\" in base \"{shown}\"."),
+                            attr,
+                        );
+                    }
+                    variant
+                }
+                Lookup::Unknown => DataType::unknown(),
+            },
+            _ => DataType::unknown(),
+        }
+    }
+
     fn reduce_subscript(
         &mut self,
         expr: NodeId,
@@ -2255,15 +3279,7 @@ impl<'a> Analyzer<'a> {
                 let name = self.name(attr);
                 self.count_member_usage(&name);
                 if let Some(b) = base {
-                    let bt = self.dt(b);
-                    if !bt.unknown
-                        && bt.is_hard_type()
-                        && bt.kind == TypeKind::Builtin
-                        && let Some(info) = self.e.builtins.get(bt.builtin_type.name())
-                        && let Some(t) = info.members.get(&name)
-                    {
-                        result = self.type_from_engine(t);
-                    }
+                    result = self.reduce_attribute(expr, b, attr, &name);
                 }
             }
         } else if let Some(i) = index {

@@ -258,13 +258,10 @@ impl DataType {
                 self.native_type.clone()
             }
             TypeKind::Class => {
-                if self.is_meta_type {
-                    return "GDScript".into();
-                }
                 if !self.class_name.is_empty() {
                     return self.class_name.clone();
                 }
-                self.script_path.clone()
+                self.class_fqcn.clone()
             }
             TypeKind::Script => {
                 if self.is_meta_type {
@@ -275,13 +272,12 @@ impl DataType {
             TypeKind::Enum => {
                 // native_type contains either the native class defining the enum
                 // or the fully qualified class name of the script defining the enum
-                let base = self
-                    .native_type
+                // (then a dot and the enum's name): keep the file name.
+                self.native_type
                     .rsplit('/')
                     .next()
                     .unwrap_or("")
-                    .to_string();
-                format!("{}.{}", base, self.enum_type)
+                    .to_string()
             }
             TypeKind::Resolving | TypeKind::Unresolved => "<unresolved type>".into(),
         }
@@ -313,7 +309,8 @@ impl DataType {
             TypeKind::Native | TypeKind::Enum => self.native_type == other.native_type,
             TypeKind::Script => self.script_path == other.script_path,
             TypeKind::Class => {
-                self.class_type == other.class_type || self.class_fqcn == other.class_fqcn
+                (self.class_type == other.class_type && self.script_path == other.script_path)
+                    || (!self.class_fqcn.is_empty() && self.class_fqcn == other.class_fqcn)
             }
             _ => false,
         }
