@@ -37,6 +37,7 @@ fn children(tree: &Tree, id: NodeId) -> Vec<NodeId> {
     };
     match &n.kind {
         Kind::Annotation { arguments, .. } => c.extend(arguments),
+        Kind::Error { children } => c.extend(children),
         Kind::Array { elements } => c.extend(elements),
         Kind::Assert { condition, message } => {
             opt(&mut c, condition);

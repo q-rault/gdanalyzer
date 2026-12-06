@@ -68,17 +68,18 @@ pub fn parse(source: &str, script_path: &str) -> ParsedScript {
 pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
     let source = syntax.source();
     let mut p = ParsedScript::new(script_path);
-    let errors = syntax.errors();
-    if !errors.is_empty() {
-        for e in errors {
-            p.errors.push(ParserError {
+    let syntax_errors: Vec<(u32, ParserError)> = syntax
+        .errors()
+        .into_iter()
+        .map(|e| {
+            let error = ParserError {
                 message: e.message,
                 start_line: e.start.line as i32,
                 start_column: e.start.column as i32,
-            });
-        }
-        return p;
-    }
+            };
+            (e.range.start as u32, error)
+        })
+        .collect();
     let eof = (
         source.len(),
         source.bytes().filter(|&b| b == b'\n').count() as i32 + 2,
@@ -95,9 +96,34 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
         current_function: None,
         current_suite: None,
         current_lambda: None,
+        cursor: 0,
+        cursors: vec![],
     };
     l.program();
+    l.reached(TextSize::from(source.len() as u32));
+    let cursors = std::mem::take(&mut l.cursors);
+    merge_errors(&mut p, syntax_errors, cursors);
     p
+}
+
+/// Put gdsyntax's errors among the lowering's in the order Godot reports
+/// them. Godot's parser reports both as it reads the script: an error of
+/// the lowering (a name declared twice...) goes after the syntax errors
+/// found before the point it is raised at (`cursors`), and before the
+/// others.
+fn merge_errors(p: &mut ParsedScript, syntax: Vec<(u32, ParserError)>, cursors: Vec<u32>) {
+    if syntax.is_empty() {
+        return;
+    }
+    let lowering = std::mem::take(&mut p.errors);
+    let mut syntax = syntax.into_iter().peekable();
+    for (error, cursor) in lowering.into_iter().zip(cursors) {
+        while let Some((_, e)) = syntax.next_if(|(at, _)| *at < cursor) {
+            p.errors.push(e);
+        }
+        p.errors.push(error);
+    }
+    p.errors.extend(syntax.map(|(_, e)| e));
 }
 
 struct Lowerer<'a> {
@@ -114,6 +140,12 @@ struct Lowerer<'a> {
     current_function: Option<NodeId>,
     current_suite: Option<NodeId>,
     current_lambda: Option<NodeId>,
+    /// How far Godot's parser would be: the end of the last construct
+    /// lowered, as a byte offset.
+    cursor: u32,
+    /// Where the parser was when each of the lowering's errors was raised,
+    /// to put them among the syntax errors (`merge_errors`).
+    cursors: Vec<u32>,
 }
 
 // ---- Tokens of the lossless tree ----
@@ -145,11 +177,7 @@ fn name_after<'a>(node: &CNode<'a>, after: Option<SyntaxKind>) -> Option<CToken<
         match e {
             CElement::Token(t) if t.kind().is_trivia() => {}
             CElement::Token(t) if seen => {
-                let name = matches!(
-                    t.kind(),
-                    IDENTIFIER | MATCH_KW | WHEN_KW | CONST_PI | CONST_TAU | CONST_INF | CONST_NAN
-                );
-                return name.then_some(t);
+                return is_name(t.kind()).then_some(t);
             }
             CElement::Token(t) if Some(t.kind()) == after => seen = true,
             CElement::Node(_) if seen => return None,
@@ -157,6 +185,14 @@ fn name_after<'a>(node: &CNode<'a>, after: Option<SyntaxKind>) -> Option<CToken<
         }
     }
     None
+}
+
+/// An identifier, or a keyword allowed as a name (`match`, `PI`...).
+fn is_name(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        IDENTIFIER | MATCH_KW | WHEN_KW | CONST_PI | CONST_TAU | CONST_INF | CONST_NAN
+    )
 }
 
 fn child_node<'a>(node: &CNode<'a>, kind: SyntaxKind) -> Option<CNode<'a>> {
@@ -204,6 +240,38 @@ fn expressions<'a>(node: &CNode<'a>) -> Vec<CNode<'a>> {
     node.children()
         .filter(|n| is_expression(n.kind()))
         .collect()
+}
+
+/// The expressions in `node` that aren't in another expression, nor in a
+/// type, a block or an `ERROR` node.
+fn expressions_inside<'a>(node: &CNode<'a>, out: &mut Vec<CNode<'a>>) {
+    for child in node.children() {
+        if is_expression(child.kind()) {
+            out.push(child);
+        } else if !matches!(child.kind(), ERROR | TYPE | SUITE) {
+            expressions_inside(&child, out);
+        }
+    }
+}
+
+/// Whether an expression node has what its lowering needs: syntax errors
+/// can leave it without (then it is also broken, see `CNode::is_broken`).
+fn well_formed(node: &CNode) -> bool {
+    let code = || {
+        node.children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(is_code)
+    };
+    match node.kind() {
+        LITERAL | NAME_REF | UNARY_EXPR | GET_NODE => code().next().is_some(),
+        PAREN_EXPR | ATTRIBUTE | CAST | TYPE_TEST | SUBSCRIPT | TERNARY_EXPR => {
+            first_expression(node).is_some()
+        }
+        BINARY_EXPR => first_expression(node).is_some() && code().any(|t| t.kind() != NOT_KW),
+        ASSIGNMENT => first_expression(node).is_some() && code().next().is_some(),
+        CALL => has_child_token(node, SUPER_KW) || first_expression(node).is_some(),
+        _ => true,
+    }
 }
 
 fn first_expression<'a>(node: &CNode<'a>) -> Option<CNode<'a>> {
@@ -341,6 +409,139 @@ impl Lowerer<'_> {
                 _ => TextRange::empty(node.text_range().start()),
             },
         }
+    }
+
+    /// Godot's parser is past `offset`: the errors raised so far were
+    /// raised before it got there.
+    fn reached(&mut self, offset: TextSize) {
+        self.cursors
+            .resize(self.p.errors.len().max(self.cursors.len()), self.cursor);
+        self.cursor = self.cursor.max(offset.into());
+    }
+
+    /// An expression a syntax error breaks: an unknown value holding the
+    /// expressions inside it that could be lowered.
+    fn error_expression(&mut self, node: &CNode) -> NodeId {
+        let mut children = vec![];
+        if node.kind() == LAMBDA {
+            children.push(self.lambda(node));
+        } else {
+            let mut inside = vec![];
+            expressions_inside(node, &mut inside);
+            for e in inside {
+                children.push(self.expression(&e));
+            }
+        }
+        let bounds = self.bounds(node);
+        let error = self.add(Kind::Error { children });
+        self.set_ext(error, bounds.start, bounds.end);
+        self.p.tree[error].span = bounds.span;
+        error
+    }
+
+    /// Whether identifier `id` names something a syntax error may have
+    /// swallowed or moved: it isn't a local in scope, and the name is one
+    /// of `Flat::lost_names`, or (`by_position`) it is past the first
+    /// syntax error, where blocks and classes may not be the ones meant.
+    fn is_lost(&self, id: NodeId, by_position: bool) -> bool {
+        let n = &self.p.tree[id];
+        self.f.has_errors()
+            && matches!(
+                &n.kind,
+                Kind::Identifier { name, source: IdentifierSource::Undefined, .. }
+                    if self.f.is_lost_name(name)
+                        || by_position && self.f.after_first_error(n.span.start())
+            )
+    }
+
+    /// An identifier that may name something a syntax error swallowed is
+    /// unknown, rather than not declared.
+    fn unless_lost(&mut self, id: NodeId) -> NodeId {
+        let lost = self.is_lost(id, true);
+        self.wrap_if(lost, id)
+    }
+
+    /// `expression` in a statement or declaration a syntax error breaks:
+    /// unknown.
+    fn wrap_if(&mut self, broken: bool, expression: NodeId) -> NodeId {
+        if !broken || matches!(self.p.tree[expression].kind, Kind::Error { .. }) {
+            return expression;
+        }
+        let error = self.add(Kind::Error {
+            children: vec![expression],
+        });
+        let n = &self.p.tree[expression];
+        let (start, end, span) = (
+            (n.start_line, n.start_column, 0, 0),
+            (0, 0, n.end_line, n.end_column),
+            n.span,
+        );
+        self.set_ext(error, start, end);
+        self.p.tree[error].span = span;
+        error
+    }
+
+    /// The expression a broken statement or declaration lacks (`var x =`,
+    /// `if:`): unknown, where it would start.
+    fn missing_expression(&mut self, bounds: &Bounds) -> NodeId {
+        let error = self.add(Kind::Error { children: vec![] });
+        self.set_ext(error, bounds.end, bounds.end);
+        self.p.tree[error].span = TextRange::empty(bounds.span.end());
+        error
+    }
+
+    /// The expression after `kind` in `node`, unknown if `node` is broken.
+    fn expression_after_in(
+        &mut self,
+        node: &CNode,
+        kind: SyntaxKind,
+        bounds: &Bounds,
+    ) -> Option<NodeId> {
+        let broken = node.is_broken();
+        match expression_after(node, kind) {
+            Some(e) => {
+                let e = self.expression(&e);
+                Some(self.wrap_if(broken, e))
+            }
+            None if broken && has_child_token(node, kind) => Some(self.missing_expression(bounds)),
+            None => None,
+        }
+    }
+
+    /// The first expression of `node` (a condition...), unknown if `node`
+    /// is broken.
+    fn first_expression_in(&mut self, node: &CNode, bounds: &Bounds) -> Option<NodeId> {
+        let broken = node.is_broken();
+        match first_expression(node) {
+            Some(e) => {
+                let e = self.expression(&e);
+                Some(self.wrap_if(broken, e))
+            }
+            None if broken => Some(self.missing_expression(bounds)),
+            None => None,
+        }
+    }
+
+    /// The block of `node` (an `if`, a loop, a function...), or an empty
+    /// one where a syntax error left none.
+    fn block_of(&mut self, node: &CNode, existing: Option<NodeId>, for_lambda: bool) -> NodeId {
+        if let Some(suite) = child_node(node, SUITE) {
+            return self.block(&suite, existing, for_lambda);
+        }
+        let suite = existing.unwrap_or_else(|| self.add(Kind::Suite(Box::default())));
+        let parent = self.current_suite;
+        let parent_in_loop = parent.is_some_and(|p| self.p.tree.suite(p).is_in_loop);
+        let cf = self.current_function;
+        let s = self.p.tree.suite_mut(suite);
+        s.parent_block = parent;
+        s.parent_function = cf;
+        if !for_lambda && parent_in_loop {
+            s.is_in_loop = true;
+        }
+        let bounds = self.bounds(node);
+        self.set_ext(suite, bounds.end, bounds.end);
+        self.p.tree[suite].span = TextRange::empty(bounds.span.end());
+        suite
     }
 
     fn set_ext(&mut self, id: NodeId, start: Ext, end: Ext) {
@@ -553,6 +754,7 @@ impl Lowerer<'_> {
                 self.p.apply_annotation(annotation, Some(head));
             }
         }
+        self.base_may_be_lost();
         self.p.apply_warning_ignores(head);
         self.class_body(&children[i.min(children.len())..], pending);
 
@@ -578,6 +780,11 @@ impl Lowerer<'_> {
 
     fn extends(&mut self, node: &CNode) {
         self.class_mut().extends_used = true;
+        let mut broken = node.is_broken();
+        let before = {
+            let c = self.class_mut();
+            (c.extends.len(), c.extends_path.clone())
+        };
         for t in node.children_with_tokens().filter_map(|e| e.into_token()) {
             match t.kind() {
                 STRING => {
@@ -586,10 +793,29 @@ impl Lowerer<'_> {
                 }
                 IDENTIFIER => {
                     let id = self.identifier(&t);
+                    let lost = self.is_lost(id, false);
                     self.class_mut().extends.push(id);
+                    if lost {
+                        broken = true;
+                    }
                 }
                 _ => {}
             }
+        }
+        if broken {
+            // A base a syntax error breaks, or that may be a class one
+            // swallowed: unknown, unless an `extends` before it names one.
+            let c = self.class_mut();
+            c.extends.truncate(before.0);
+            c.extends_path = before.1;
+        }
+    }
+
+    /// A class without `extends` in a script where a syntax error may have
+    /// swallowed one: its base is unknown rather than `RefCounted`.
+    fn base_may_be_lost(&mut self) {
+        if self.f.extends_lost() && !self.class_mut().extends_used {
+            self.class_mut().extends_used = true;
         }
     }
 
@@ -656,10 +882,13 @@ impl Lowerer<'_> {
             }
             CONST => self.constant(node),
             SIGNAL => self.signal(node),
-            FUNC => self.function(node, is_static),
-            CLASS => self.class(node),
-            _ => self.enumeration(node),
+            FUNC => Some(self.function(node, is_static)),
+            CLASS => Some(self.class(node)),
+            _ => Some(self.enumeration(node)),
         };
+        self.reached(node.text_range().end());
+        // Without a name, Godot's parser drops the member (a syntax error).
+        let Some(member) = member else { return };
         self.p.tree[member].annotations.extend(annotations);
         self.p.apply_warning_ignores(member);
 
@@ -720,6 +949,7 @@ impl Lowerer<'_> {
             let members: Vec<CNode> = body.children().collect();
             self.class_body(&members, vec![]);
         }
+        self.base_may_be_lost();
         let end = bounds.end;
         self.set_ext(n_class, start, end);
         self.p.tree[n_class].span = bounds.span;
@@ -729,10 +959,10 @@ impl Lowerer<'_> {
 
     // ---- Members ----
 
-    fn variable(&mut self, node: &CNode, is_static: bool, allow_property: bool) -> NodeId {
+    fn variable(&mut self, node: &CNode, is_static: bool, allow_property: bool) -> Option<NodeId> {
         let bounds = self.bounds(node);
-        let start = self.ext(&child_token(node, VAR_KW).unwrap());
-        let ident = name_after(node, Some(VAR_KW)).unwrap();
+        let start = self.ext(&child_token(node, VAR_KW)?);
+        let ident = name_after(node, Some(VAR_KW))?;
         let identifier = self.identifier(&ident);
         let mut a = ParsedScript::new_assignable(identifier);
         a.infer_datatype = infers_type(node);
@@ -748,7 +978,7 @@ impl Lowerer<'_> {
             is_static,
         });
         let ty = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
-        let initializer = expression_after(node, EQUAL).map(|e| self.expression(&e));
+        let initializer = self.expression_after_in(node, EQUAL, &bounds);
         if let Kind::Variable { a, assignments, .. } = &mut self.p.tree[variable].kind {
             a.datatype_specifier = ty;
             a.initializer = initializer;
@@ -769,7 +999,7 @@ impl Lowerer<'_> {
         };
         self.set_ext(variable, start, end);
         self.p.tree[variable].span = bounds.span;
-        variable
+        Some(variable)
     }
 
     fn property(&mut self, variable: NodeId, property: &CNode) -> PropertyStyle {
@@ -838,9 +1068,8 @@ impl Lowerer<'_> {
                     .children_with_tokens()
                     .filter_map(|e| e.into_token())
                     .filter(|t| t.kind() == COLON)
-                    .last()
-                    .unwrap();
-                self.ext(&colon)
+                    .last();
+                colon.map_or(keyword, |c| self.ext(&c))
             };
             self.set_ext(identifier, id_ext, id_ext);
             self.p.tree[identifier].span = child_token(&accessor, IDENTIFIER).unwrap().text_range();
@@ -887,8 +1116,7 @@ impl Lowerer<'_> {
                 }
             }
             if ok {
-                let suite = child_node(&accessor, SUITE).unwrap();
-                let body = self.block(&suite, Some(body), false);
+                let body = self.block_of(&accessor, Some(body), false);
                 self.p.tree.function_mut(function).body = Some(body);
                 if let Kind::Variable { setter, getter, .. } = &mut self.p.tree[variable].kind {
                     if is_setter {
@@ -906,15 +1134,15 @@ impl Lowerer<'_> {
         style
     }
 
-    fn constant(&mut self, node: &CNode) -> NodeId {
+    fn constant(&mut self, node: &CNode) -> Option<NodeId> {
         let bounds = self.bounds(node);
-        let start = self.ext(&child_token(node, CONST_KW).unwrap());
-        let identifier = self.identifier(&name_after(node, Some(CONST_KW)).unwrap());
+        let start = self.ext(&child_token(node, CONST_KW)?);
+        let identifier = self.identifier(&name_after(node, Some(CONST_KW))?);
         let mut a = ParsedScript::new_assignable(identifier);
         a.infer_datatype = infers_type(node);
         let constant = self.add(Kind::Constant(a));
         let ty = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
-        let initializer = expression_after(node, EQUAL).map(|e| self.expression(&e));
+        let initializer = self.expression_after_in(node, EQUAL, &bounds);
         if let Kind::Constant(a) = &mut self.p.tree[constant].kind {
             a.datatype_specifier = ty;
             a.initializer = initializer;
@@ -922,23 +1150,23 @@ impl Lowerer<'_> {
         let end = bounds.end_stmt;
         self.set_ext(constant, start, end);
         self.p.tree[constant].span = bounds.span;
-        constant
+        Some(constant)
     }
 
-    fn parameter(&mut self, node: &CNode) -> NodeId {
+    fn parameter(&mut self, node: &CNode) -> Option<NodeId> {
         let bounds = self.bounds(node);
         let ident = node
             .children_with_tokens()
             .filter_map(|e| e.into_token())
             .find(|t| is_code(t) && t.kind() != PERIOD_PERIOD_PERIOD)
-            .unwrap();
+            .filter(|t| is_name(t.kind()))?;
         let start = self.ext(&ident);
         let identifier = self.identifier(&ident);
         let mut a = ParsedScript::new_assignable(identifier);
         a.infer_datatype = infers_type(node);
         let parameter = self.add(Kind::Parameter(a));
         let ty = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
-        let initializer = expression_after(node, EQUAL).map(|e| self.expression(&e));
+        let initializer = self.expression_after_in(node, EQUAL, &bounds);
         if let Kind::Parameter(a) = &mut self.p.tree[parameter].kind {
             a.datatype_specifier = ty;
             a.initializer = initializer;
@@ -946,13 +1174,13 @@ impl Lowerer<'_> {
         let end = bounds.end;
         self.set_ext(parameter, start, end);
         self.p.tree[parameter].span = bounds.span;
-        parameter
+        Some(parameter)
     }
 
-    fn signal(&mut self, node: &CNode) -> NodeId {
+    fn signal(&mut self, node: &CNode) -> Option<NodeId> {
         let bounds = self.bounds(node);
-        let start = self.ext(&child_token(node, SIGNAL_KW).unwrap());
-        let identifier = self.identifier(&name_after(node, Some(SIGNAL_KW)).unwrap());
+        let start = self.ext(&child_token(node, SIGNAL_KW)?);
+        let identifier = self.identifier(&name_after(node, Some(SIGNAL_KW))?);
         let signal = self.add(Kind::Signal {
             identifier,
             parameters: vec![],
@@ -962,6 +1190,8 @@ impl Lowerer<'_> {
         if let Some(list) = child_node(node, PARAM_LIST) {
             for param in list.children().filter(|n| n.kind() == PARAM) {
                 let parameter = self.parameter(&param);
+                self.reached(param.text_range().end());
+                let Some(parameter) = parameter else { continue };
                 let name = match &self.p.tree[parameter].kind {
                     Kind::Parameter(a) => self.p.tree.name_of(a.identifier),
                     _ => unreachable!(),
@@ -989,7 +1219,7 @@ impl Lowerer<'_> {
         let end = bounds.end_stmt;
         self.set_ext(signal, start, end);
         self.p.tree[signal].span = bounds.span;
-        signal
+        Some(signal)
     }
 
     fn enumeration(&mut self, node: &CNode) -> NodeId {
@@ -1011,8 +1241,11 @@ impl Lowerer<'_> {
         };
         let mut elements: std::collections::HashMap<String, i32> = Default::default();
         for value in node.children().filter(|n| n.kind() == ENUM_VALUE) {
-            let t = name_after(&value, None).unwrap();
+            let Some(t) = name_after(&value, None) else {
+                continue;
+            };
             let identifier = self.identifier(&t);
+            self.reached(t.text_range().end());
             let name = t.text().to_string();
             let at = self.ext(&t);
             let line = at.0;
@@ -1035,7 +1268,10 @@ impl Lowerer<'_> {
                 }
             }
             elements.insert(name.clone(), line);
-            let custom_value = first_expression(&value).map(|e| self.expression(&e));
+            let custom_value = first_expression(&value).map(|e| {
+                let e = self.expression(&e);
+                self.wrap_if(value.is_broken(), e)
+            });
             let index = match &self.p.tree[enum_node].kind {
                 Kind::Enum { values, .. } => values.len() as i32,
                 _ => 0,
@@ -1074,9 +1310,10 @@ impl Lowerer<'_> {
         self.p.tree.function_mut(function).is_static = is_static;
         let previous_function = self.current_function;
         self.current_function = Some(function);
-        let name = name_after(node, Some(FUNC_KW)).unwrap();
-        let id = self.identifier(&name);
-        self.p.tree.function_mut(function).identifier = Some(id);
+        if let Some(name) = name_after(node, Some(FUNC_KW)) {
+            let id = self.identifier(&name);
+            self.p.tree.function_mut(function).identifier = Some(id);
+        }
 
         let body = self.add(Kind::Suite(Box::default()));
         let previous_suite = self.current_suite;
@@ -1122,6 +1359,8 @@ impl Lowerer<'_> {
             for param in list.children().filter(|n| n.kind() == PARAM) {
                 let is_rest = has_child_token(&param, PERIOD_PERIOD_PERIOD);
                 let parameter = self.parameter(&param);
+                self.reached(param.text_range().end());
+                let Some(parameter) = parameter else { continue };
                 let name = match &self.p.tree[parameter].kind {
                     Kind::Parameter(a) => self.p.tree.name_of(a.identifier),
                     _ => unreachable!(),
@@ -1161,6 +1400,7 @@ impl Lowerer<'_> {
                 }
             }
         }
+        self.p.tree.function_mut(function).broken_signature = node.is_broken();
         if let Some(rt) = child_node(node, RETURN_TYPE).and_then(|r| child_node(&r, TYPE)) {
             let t = self.type_(&rt, true);
             self.p.tree.function_mut(function).return_type = t;
@@ -1185,7 +1425,8 @@ impl Lowerer<'_> {
         let mut arguments = vec![];
         if let Some(args) = child_node(node, ANNOTATION_ARGS) {
             for e in expressions(&args) {
-                arguments.push(self.expression(&e));
+                let e = self.expression(&e);
+                arguments.push(self.wrap_if(node.is_broken(), e));
             }
         }
         if let Kind::Annotation { arguments: a, .. } = &mut self.p.tree[annotation].kind {
@@ -1194,6 +1435,7 @@ impl Lowerer<'_> {
         let end = bounds.end_stmt;
         self.set_ext(annotation, start, end);
         self.p.tree[annotation].span = bounds.span;
+        self.reached(node.text_range().end());
         annotation
     }
 
@@ -1225,7 +1467,9 @@ impl Lowerer<'_> {
         self.set_ext(suite, start, end);
         self.p.tree[suite].span = bounds.span;
         for child in node.children() {
-            let Some(statement) = self.statement(&child) else {
+            let statement = self.statement(&child);
+            self.reached(child.text_range().end());
+            let Some(statement) = statement else {
                 continue;
             };
             self.suite().statements.push(statement);
@@ -1309,8 +1553,13 @@ impl Lowerer<'_> {
                 self.p.tree[r].span = self.bounds(node).span;
                 Some(r)
             }
-            VAR => Some(self.variable(node, false, false)),
-            CONST => Some(self.constant(node)),
+            // Without a name (a syntax error), what is in the declaration.
+            VAR => self
+                .variable(node, false, false)
+                .or_else(|| Some(self.error_expression(node))),
+            CONST => self
+                .constant(node)
+                .or_else(|| Some(self.error_expression(node))),
             IF_STMT => Some(self.if_statement(node)),
             FOR_STMT => Some(self.for_statement(node)),
             WHILE_STMT => Some(self.while_statement(node)),
@@ -1321,11 +1570,11 @@ impl Lowerer<'_> {
                     value: None,
                     void_return: false,
                 });
-                let value = first_expression(node).map(|e| self.expression(&e));
+                let bounds = self.bounds(node);
+                let value = self.first_expression_in(node, &bounds);
                 if let Kind::Return { value: v, .. } = &mut self.p.tree[n_return].kind {
                     *v = value;
                 }
-                let bounds = self.bounds(node);
                 let end = bounds.end_stmt;
                 self.set_ext(n_return, start, end);
                 self.p.tree[n_return].span = bounds.span;
@@ -1341,8 +1590,15 @@ impl Lowerer<'_> {
                 let exprs = child_node(node, ARG_LIST)
                     .map(|a| expressions(&a))
                     .unwrap_or_default();
-                let condition = exprs.first().map(|e| self.expression(e));
-                let message = exprs.get(1).map(|e| self.expression(e));
+                let broken = node.is_broken();
+                let condition = exprs.first().map(|e| {
+                    let e = self.expression(e);
+                    self.wrap_if(broken, e)
+                });
+                let message = exprs.get(1).map(|e| {
+                    let e = self.expression(e);
+                    self.wrap_if(broken, e)
+                });
                 self.p.tree[assert].kind = Kind::Assert { condition, message };
                 let bounds = self.bounds(node);
                 let end = bounds.end_stmt;
@@ -1352,8 +1608,13 @@ impl Lowerer<'_> {
             }
             EXPR_STMT => {
                 let e = self.expression(&first_expression(node)?);
+                let e = self.wrap_if(node.is_broken(), e);
+                self.reached(node.text_range().end());
                 match &self.p.tree[e].kind {
-                    Kind::Assignment { .. } | Kind::Await { .. } | Kind::Call { .. } => {}
+                    Kind::Assignment { .. }
+                    | Kind::Await { .. }
+                    | Kind::Call { .. }
+                    | Kind::Error { .. } => {}
                     Kind::Preload { .. } => self.p.push_warning(e, "RETURN_VALUE_DISCARDED", vec!["preload".into()]),
                     Kind::Lambda { .. } => self.p.push_error_at("Standalone lambdas cannot be accessed. Consider assigning it to a variable.", e),
                     Kind::Literal { value } => {
@@ -1402,8 +1663,9 @@ impl Lowerer<'_> {
             true_block: None,
             false_block: None,
         });
-        let condition = first_expression(node).map(|e| self.expression(&e));
-        let true_block = self.block(&child_node(node, SUITE).unwrap(), None, false);
+        let bounds = self.bounds(node);
+        let condition = self.first_expression_in(node, &bounds);
+        let true_block = self.block_of(node, None, false);
         self.p.tree.suite_mut(true_block).parent_if = Some(n_if);
         if self.p.tree.suite(true_block).has_continue {
             self.suite().has_continue = true;
@@ -1429,7 +1691,7 @@ impl Lowerer<'_> {
                 false_block = Some(else_block);
                 self.current_suite = previous_suite;
             } else {
-                false_block = Some(self.block(&child_node(next, SUITE).unwrap(), None, false));
+                false_block = Some(self.block_of(next, None, false));
             }
         }
         self.p.tree[n_if].kind = Kind::If {
@@ -1463,7 +1725,11 @@ impl Lowerer<'_> {
         });
         let variable = name_after(node, Some(FOR_KW)).map(|t| self.identifier(&t));
         let datatype_specifier = child_node(node, TYPE).and_then(|t| self.type_(&t, false));
-        let list = expression_after(node, IN_KW).map(|e| self.expression(&e));
+        let list = self.expression_after_in(node, IN_KW, &bounds);
+        // Godot checks the variable's name once it reaches the block.
+        let block_start =
+            child_node(node, SUITE).map_or(node.text_range().end(), |b| b.text_range().start());
+        self.reached(block_start);
         let suite = self.add(Kind::Suite(Box::default()));
         if let Some(v) = variable {
             let name = self.p.tree.name_of(v);
@@ -1488,7 +1754,7 @@ impl Lowerer<'_> {
             });
         }
         self.p.tree.suite_mut(suite).is_in_loop = true;
-        let loop_body = self.block(&child_node(node, SUITE).unwrap(), Some(suite), false);
+        let loop_body = self.block_of(node, Some(suite), false);
         self.p.tree[n_for].kind = Kind::For {
             variable,
             datatype_specifier,
@@ -1508,10 +1774,10 @@ impl Lowerer<'_> {
             condition: None,
             loop_body: None,
         });
-        let condition = first_expression(node).map(|e| self.expression(&e));
+        let condition = self.first_expression_in(node, &bounds);
         let suite = self.add(Kind::Suite(Box::default()));
         self.p.tree.suite_mut(suite).is_in_loop = true;
-        let loop_body = self.block(&child_node(node, SUITE).unwrap(), Some(suite), false);
+        let loop_body = self.block_of(node, Some(suite), false);
         self.p.tree[n_while].kind = Kind::While {
             condition,
             loop_body: Some(loop_body),
@@ -1529,7 +1795,7 @@ impl Lowerer<'_> {
             test: None,
             branches: vec![],
         });
-        let test = first_expression(node).map(|e| self.expression(&e));
+        let test = self.first_expression_in(node, &bounds);
         self.p.tree[match_node].kind = Kind::Match {
             test,
             branches: vec![],
@@ -1623,6 +1889,29 @@ impl Lowerer<'_> {
                 patterns.push(pattern);
             }
         }
+        if node.is_broken() {
+            // A branch a syntax error breaks (`match :` read as a pattern
+            // followed by no block): its patterns' values are unknown.
+            for p in &patterns {
+                if let Kind::Pattern {
+                    kind: kind @ (PatternKind::Literal | PatternKind::Expression),
+                    node: Some(e),
+                    ..
+                } = &self.p.tree[*p].kind
+                {
+                    let (kind, e) = (*kind, *e);
+                    let wrapped = self.wrap_if(true, e);
+                    if let Kind::Pattern { kind: k, node, .. } = &mut self.p.tree[*p].kind {
+                        *k = if wrapped == e {
+                            kind
+                        } else {
+                            PatternKind::Expression
+                        };
+                        *node = Some(wrapped);
+                    }
+                }
+            }
+        }
         let mut guard_body = None;
         if let Some(guard) = child_node(node, PATTERN_GUARD) {
             let gb = self.add(Kind::Suite(Box::default()));
@@ -1630,8 +1919,8 @@ impl Lowerer<'_> {
             let parent_block = self.current_suite;
             self.p.tree.suite_mut(gb).parent_block = parent_block;
             self.current_suite = Some(gb);
-            if let Some(e) = first_expression(&guard) {
-                let g = self.expression(&e);
+            let guard_bounds = self.bounds(&guard);
+            if let Some(g) = self.first_expression_in(&guard, &guard_bounds) {
                 self.p.tree.suite_mut(gb).statements.push(g);
             }
             self.current_suite = parent_block;
@@ -1644,7 +1933,7 @@ impl Lowerer<'_> {
         }
         let suite = self.add(Kind::Suite(Box::default()));
         self.add_binds(suite, patterns.first().copied());
-        let block = self.block(&child_node(node, SUITE).unwrap(), Some(suite), false);
+        let block = self.block_of(node, Some(suite), false);
         self.p.tree[branch].kind = Kind::MatchBranch {
             patterns,
             block: Some(block),
@@ -1680,7 +1969,16 @@ impl Lowerer<'_> {
         };
         match node.kind() {
             BIND_PATTERN => {
-                let t = name_after(node, Some(VAR_KW)).unwrap();
+                let Some(t) = name_after(node, Some(VAR_KW)) else {
+                    // `var` without a name (a syntax error): unknown.
+                    let error = self.missing_expression(&bounds);
+                    if let Kind::Pattern { kind, node, .. } = &mut self.p.tree[pattern].kind {
+                        *kind = PatternKind::Expression;
+                        *node = Some(error);
+                    }
+                    return Some(pattern);
+                };
+                self.reached(t.text_range().end());
                 let bind = self.identifier(&t);
                 let name = t.text().to_string();
                 if let Kind::Pattern { kind, node, .. } = &mut self.p.tree[pattern].kind {
@@ -1749,7 +2047,10 @@ impl Lowerer<'_> {
                                 self.p.tree[sub].span = bounds.span;
                                 (None, Some(sub))
                             } else {
-                                let key = first_expression(&entry).map(|e| self.expression(&e));
+                                let key = first_expression(&entry).map(|e| {
+                                    let e = self.expression(&e);
+                                    self.wrap_if(node.is_broken(), e)
+                                });
                                 let value = entry.children().find(|n| is_pattern(n.kind()));
                                 let value = value
                                     .and_then(|v| self.pattern(&v, Some(root.unwrap_or(pattern))));
@@ -1764,7 +2065,13 @@ impl Lowerer<'_> {
                 }
             }
             _ => {
-                let expression = self.expression(&first_expression(node).unwrap());
+                let expression = match first_expression(node) {
+                    Some(e) => {
+                        let e = self.expression(&e);
+                        self.wrap_if(node.is_broken(), e)
+                    }
+                    None => self.missing_expression(&bounds),
+                };
                 let kind = if matches!(self.p.tree[expression].kind, Kind::Literal { .. }) {
                     PatternKind::Literal
                 } else {
@@ -1782,6 +2089,9 @@ impl Lowerer<'_> {
     // ---- Expressions ----
 
     fn expression(&mut self, node: &CNode) -> NodeId {
+        if node.is_broken() || !well_formed(node) {
+            return self.error_expression(node);
+        }
         let first_token = || {
             node.children_with_tokens()
                 .filter_map(|e| e.into_token())
@@ -1817,7 +2127,10 @@ impl Lowerer<'_> {
                 self.p.tree[literal].span = span;
                 literal
             }
-            NAME_REF => self.identifier(&first_token().unwrap()),
+            NAME_REF => {
+                let id = self.identifier(&first_token().unwrap());
+                self.unless_lost(id)
+            }
             SELF_EXPR => {
                 let s = self.add(Kind::SelfNode {
                     current_class: self.current_class,
@@ -2013,7 +2326,13 @@ impl Lowerer<'_> {
                 let mut elements = vec![];
                 for entry in entries {
                     let exprs = expressions(&entry);
-                    let key = exprs.first().map(|e| self.expression(e));
+                    // A Lua-style key is a name, not a reference: never lost.
+                    let key = exprs.first().map(|e| match e.tokens().next() {
+                        Some(t) if lua_style && e.kind() == NAME_REF && !e.is_broken() => {
+                            self.identifier(&t)
+                        }
+                        _ => self.expression(e),
+                    });
                     if lua_style && let Some(k) = key {
                         self.p.tree[k].is_constant = true;
                         let v = match &self.p.tree[k].kind {
@@ -2062,6 +2381,12 @@ impl Lowerer<'_> {
                 };
                 self.set_ext(attribute, s, end);
                 self.p.tree[attribute].span = span;
+                // A member of `self` past the first syntax error may be in
+                // another class than meant.
+                let on_self = matches!(self.p.tree[base].kind, Kind::SelfNode { .. });
+                if self.is_lost(id, on_self) {
+                    return self.wrap_if(true, attribute);
+                }
                 attribute
             }
             SUBSCRIPT => {
@@ -2184,6 +2509,14 @@ impl Lowerer<'_> {
                 };
                 self.set_ext(call, s, end);
                 self.p.tree[call].span = span;
+                // A callee that may be in code a syntax error swallowed.
+                let lost = callee.is_some_and(|c| {
+                    matches!(self.p.tree[c].kind, Kind::Error { .. })
+                        || is_super && self.is_lost(c, true)
+                });
+                if lost {
+                    return self.wrap_if(true, call);
+                }
                 call
             }
             GET_NODE => {
@@ -2226,7 +2559,7 @@ impl Lowerer<'_> {
                 preload
             }
             LAMBDA => self.lambda(node),
-            other => panic!("lowering: unexpected expression node {other:?}"),
+            _ => self.error_expression(node),
         }
     }
 
@@ -2268,7 +2601,7 @@ impl Lowerer<'_> {
         self.current_suite = Some(body);
         self.signature(function, body, node, "lambda");
         self.current_suite = previous_suite;
-        let body = self.block(&child_node(node, SUITE).unwrap(), Some(body), true);
+        let body = self.block_of(node, Some(body), true);
         self.p.tree.function_mut(function).body = Some(body);
         self.set_ext(function, start, end);
         self.p.tree[function].span = bounds.span;
@@ -2297,6 +2630,17 @@ impl Lowerer<'_> {
         self.p.tree[ty].span = bounds.span;
         if has_child_token(node, VOID_KW) {
             return allow_void.then_some(ty);
+        }
+        // A type a syntax error breaks, or that may name a class one
+        // swallowed, is unknown (not absent, which would make the
+        // declaration untyped).
+        let lost = || {
+            node.tokens()
+                .any(|t| t.kind() == IDENTIFIER && self.f.is_lost_name(t.text()))
+        };
+        if node.is_broken() || self.f.has_errors() && lost() {
+            self.p.tree[ty].kind = Kind::Error { children: vec![] };
+            return Some(ty);
         }
         let mut chain = vec![];
         for t in node

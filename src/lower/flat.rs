@@ -31,6 +31,42 @@ struct Elem {
 pub(crate) struct Flat<'s> {
     source: &'s str,
     elems: Vec<Elem>,
+    /// Per element: whether it is broken, that is the node a syntax error
+    /// falls in, or one of the nodes up to the expression, statement or
+    /// declaration it is part of. Empty if the tree has no errors.
+    broken: Vec<bool>,
+    /// The names a syntax error may have swallowed the declaration of, or
+    /// moved out of their scope (see `mark_errors`).
+    lost_names: std::collections::HashSet<&'s str>,
+    /// Whether an `ERROR` node holds `extends`.
+    extends_lost: bool,
+    /// Where the first syntax error is: past it, Godot's recovery may have
+    /// moved code out of its block or class.
+    first_error: u32,
+}
+
+/// Nodes a syntax error in them breaks the parent of: what the lowering
+/// reads as part of an expression, a statement or a declaration.
+fn is_part(kind: SyntaxKind) -> bool {
+    use SyntaxKind::*;
+    matches!(
+        kind,
+        ERROR
+            | ANNOTATION_ARGS
+            | ENUM_VALUE
+            | PARAM_LIST
+            | PARAM
+            | RETURN_TYPE
+            | TYPE
+            | TYPE_ARGS
+            | PROPERTY
+            | SETTER
+            | GETTER
+            | PATTERN_GUARD
+            | DICT_PATTERN_ENTRY
+            | DICT_ENTRY
+            | ARG_LIST
+    )
 }
 
 impl<'s> Flat<'s> {
@@ -100,7 +136,176 @@ impl<'s> Flat<'s> {
                 }
             }
         }
-        Flat { source, elems }
+        let mut flat = Flat {
+            source,
+            elems,
+            broken: vec![],
+            lost_names: Default::default(),
+            extends_lost: false,
+            first_error: u32::MAX,
+        };
+        if syntax.has_errors() {
+            flat.mark_errors(syntax);
+        }
+        flat
+    }
+
+    /// Mark the nodes syntax errors break: the innermost node an error's
+    /// range is in (the parent of an `ERROR` node), then its parents up to
+    /// the first one that isn't a part of another (`is_part`).
+    fn mark_errors(&mut self, syntax: &SyntaxTree) {
+        use SyntaxKind::*;
+        self.broken = vec![false; self.elems.len()];
+        let errors = syntax.errors();
+        let mut owners: Vec<u32> = errors
+            .iter()
+            .map(|e| self.innermost(e.range.start as u32, e.range.end as u32))
+            .collect();
+        owners.extend(
+            self.elems
+                .iter()
+                .filter(|e| e.kind == ERROR)
+                .map(|e| e.parent),
+        );
+        let first_error_node = self.elems.iter().find(|e| e.kind == ERROR).map(|e| e.start);
+        self.first_error = errors
+            .iter()
+            .map(|e| e.range.start as u32)
+            .chain(first_error_node)
+            .min()
+            .unwrap_or(u32::MAX);
+        for mut i in owners {
+            loop {
+                if self.broken[i as usize] {
+                    break;
+                }
+                self.broken[i as usize] = true;
+                let kind = self.elems[i as usize].kind;
+                // An empty block: its statement lacks one (`if x:` and
+                // nothing indented after it).
+                let empty_block = kind == SUITE && !self.has_statement(i);
+                if i == 0 || !is_part(kind) && !empty_block {
+                    break;
+                }
+                i = self.elems[i as usize].parent;
+            }
+        }
+        // The names whose declarations or scopes a syntax error may have
+        // changed: those in `ERROR` nodes and broken ones, and, as Godot's
+        // recovery can end a block or a class early (an unexpected indent
+        // closes the block), those of locals and of inner classes' members.
+        let mut in_error = vec![false; self.elems.len()];
+        let mut in_scope = vec![false; self.elems.len()];
+        // In the body of a function with a broken signature: the body may be
+        // code from elsewhere that recovery pulled in (an enum's values).
+        let mut in_unsure = vec![false; self.elems.len()];
+        let mut previous = SOURCE_FILE;
+        for i in 0..self.elems.len() {
+            let e = &self.elems[i];
+            let parent = e.parent as usize;
+            if i > 0 {
+                in_error[i] = e.kind == ERROR || in_error[parent];
+                in_scope[i] = matches!(e.kind, SUITE | CLASS_BODY) || in_scope[parent];
+                in_unsure[i] = in_unsure[parent]
+                    || e.kind == SUITE
+                        && matches!(self.elems[parent].kind, FUNC | LAMBDA)
+                        && self.broken[parent];
+            }
+            if !e.kind.is_token() {
+                continue;
+            }
+            // A token straight in a file, class body or block is debris that
+            // recovery left outside any declaration or statement.
+            let loose = matches!(self.elems[parent].kind, SOURCE_FILE | SUITE | CLASS_BODY);
+            if e.kind == EXTENDS_KW && (in_error[i] || loose) {
+                self.extends_lost = true;
+            }
+            let in_broken = in_error[i] || self.broken[parent];
+            if e.kind == ERROR_TOKEN || in_broken && e.kind == STRING {
+                // Text the tokenizer gave up on (an unterminated string runs
+                // to the end of the file), or a string that may hold code
+                // (a stray quote pairs with a later one): the words in it.
+                let text = &self.source[e.start as usize..e.end as usize];
+                let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                self.lost_names.extend(words.filter(|w| !w.is_empty()));
+                if text.contains("extends") {
+                    self.extends_lost = true;
+                }
+            }
+            if self.elems[parent].kind == NAME_REF && e.kind != IDENTIFIER {
+                // A keyword taken as a name (`match`): recovery may have
+                // broken up the statement it starts.
+                self.lost_names
+                    .insert(&self.source[e.start as usize..e.end as usize]);
+            }
+            if e.kind == IDENTIFIER {
+                let declared =
+                    matches!(
+                        previous,
+                        VAR_KW | CONST_KW | FUNC_KW | CLASS_KW | SIGNAL_KW | ENUM_KW | FOR_KW
+                    ) || matches!(self.elems[parent].kind, PARAM | ENUM_VALUE | BIND_PATTERN);
+                // A named lambda may be a function a syntax error moved
+                // into an expression.
+                let lambda = declared && self.elems[parent].kind == LAMBDA;
+                if in_broken || loose || lambda || in_unsure[i] || declared && in_scope[i] {
+                    self.lost_names
+                        .insert(&self.source[e.start as usize..e.end as usize]);
+                }
+            }
+            if !e.kind.is_trivia() && !matches!(e.kind, NEWLINE | INDENT | DEDENT) {
+                previous = e.kind;
+            }
+        }
+    }
+
+    /// Whether node `i` has a child node other than `ERROR`.
+    fn has_statement(&self, i: u32) -> bool {
+        let mut child = i + 1;
+        while child <= self.elems[i as usize].last {
+            let c = &self.elems[child as usize];
+            if !c.kind.is_token() && c.kind != SyntaxKind::ERROR {
+                return true;
+            }
+            child = c.last + 1;
+        }
+        false
+    }
+
+    /// The innermost node whose range holds `start..end`.
+    fn innermost(&self, start: u32, end: u32) -> u32 {
+        let mut node = 0u32;
+        'down: loop {
+            let mut child = node + 1;
+            while child <= self.elems[node as usize].last {
+                let c = &self.elems[child as usize];
+                if !c.kind.is_token() && c.start <= start && end <= c.end && c.start < c.end {
+                    node = child;
+                    continue 'down;
+                }
+                child = c.last + 1;
+            }
+            return node;
+        }
+    }
+
+    /// Whether the tree has syntax errors.
+    pub(crate) fn has_errors(&self) -> bool {
+        !self.broken.is_empty()
+    }
+
+    /// Whether an `ERROR` node holds `extends`.
+    pub(crate) fn extends_lost(&self) -> bool {
+        self.extends_lost
+    }
+
+    /// Whether `offset` is past the first syntax error.
+    pub(crate) fn after_first_error(&self, offset: TextSize) -> bool {
+        u32::from(offset) >= self.first_error
+    }
+
+    /// Whether `name` is one of `lost_names`.
+    pub(crate) fn is_lost_name(&self, name: &str) -> bool {
+        self.lost_names.contains(name)
     }
 
     /// The number of nodes and tokens.
@@ -159,6 +364,11 @@ impl<'a> CNode<'a> {
 
     pub(crate) fn text_range(&self) -> TextRange {
         self.f.range(self.i)
+    }
+
+    /// Whether a syntax error breaks this node (see `Flat::broken`).
+    pub(crate) fn is_broken(&self) -> bool {
+        self.f.broken.get(self.i as usize).is_some_and(|b| *b)
     }
 
     fn last(&self) -> u32 {

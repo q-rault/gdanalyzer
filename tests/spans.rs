@@ -285,12 +285,16 @@ fn spans_on_godot_tests() {
                 continue;
             }
             checked += 1;
-            let text = &source[r];
-            assert_eq!(text.trim(), text, "{}: {:?}", f.display(), n.kind);
-            let first = syntax.root().token_at_offset(r.start()).right_biased();
-            assert_eq!(first.map(|t| t.text_range().start()), Some(r.start()));
-            let last = syntax.root().token_at_offset(r.end()).left_biased();
-            assert_eq!(last.map(|t| t.text_range().end()), Some(r.end()));
+            // With syntax errors, a span may end in text the tokenizer gave
+            // up on (an unterminated string, whitespace included).
+            if syntax.errors().is_empty() {
+                let text = &source[r];
+                assert_eq!(text.trim(), text, "{}: {:?}", f.display(), n.kind);
+                let first = syntax.root().token_at_offset(r.start()).right_biased();
+                assert_eq!(first.map(|t| t.text_range().start()), Some(r.start()));
+                let last = syntax.root().token_at_offset(r.end()).left_biased();
+                assert_eq!(last.map(|t| t.text_range().end()), Some(r.end()));
+            }
             let inside: Vec<_> = match &n.kind {
                 Kind::BinaryOp { left, right, .. } => vec![*left, *right],
                 Kind::Assignment {

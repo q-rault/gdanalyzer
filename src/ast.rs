@@ -183,6 +183,10 @@ pub struct FunctionData {
     pub is_static: bool,
     pub is_coroutine: bool,
     pub source_lambda: Option<NodeId>,
+    /// gdanalyzer only: a syntax error breaks the signature (`func f(a, :`),
+    /// so its parameters may not be the ones meant: calls to it can't be
+    /// checked against them.
+    pub broken_signature: bool,
     pub resolved_signature: bool,
     pub resolved_body: bool,
 }
@@ -280,6 +284,16 @@ pub enum Kind {
     Enum {
         identifier: Option<NodeId>,
         values: Vec<EnumValue>,
+    },
+    /// gdanalyzer only: an expression a syntax error breaks (`1 +`,
+    /// `foo(a,, b)`), or one that may depend on code a syntax error
+    /// swallowed. It has an unknown type, so no check involves it, and
+    /// holds what could be lowered of it (its operands, the arguments of a
+    /// call...), for their spans and the usages of what they name. Godot
+    /// doesn't analyze a script with syntax errors; gdanalyzer does, but
+    /// reports nothing about the broken parts.
+    Error {
+        children: Vec<NodeId>,
     },
     For {
         variable: Option<NodeId>,
@@ -431,6 +445,7 @@ impl Node {
                 | Kind::Call { .. }
                 | Kind::Cast { .. }
                 | Kind::Dictionary { .. }
+                | Kind::Error { .. }
                 | Kind::GetNode { .. }
                 | Kind::Identifier { .. }
                 | Kind::Lambda { .. }
