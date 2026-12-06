@@ -2,7 +2,7 @@
 //! what gdanalyzer reports with the expected output: the status line and the
 //! errors or warnings, not what the scripts print when run.
 //!
-//!   cargo run --release --bin conformance -- <godot>/modules/gdscript/tests/scripts [-v] [filter]
+//!   cargo run --release --bin conformance -- <godot>/modules/gdscript/tests/scripts [-v] [--lower] [filter]
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -35,7 +35,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let root = Path::new(&args[0]);
     let verbose = args.iter().any(|a| a == "-v");
-    let filter = args.iter().skip(1).find(|a| *a != "-v").cloned().unwrap_or_default();
+    // --lower: build the tree from gdsyntax's instead of gdanalyzer's parser.
+    let lowered = args.iter().any(|a| a == "--lower");
+    let filter = args.iter().skip(1).find(|a| !a.starts_with('-')).cloned().unwrap_or_default();
     // (passed, total) per category, and how the outcome compares when only
     // the status line is compared.
     let mut stats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
@@ -65,7 +67,8 @@ fn main() {
             let rel = entry.strip_prefix(root).unwrap();
             let category = rel.parent().unwrap().to_string_lossy().to_string();
             let expected = expected_of(&out);
-            let actual = std::panic::catch_unwind(|| gdanalyzer::check_like_godot_tests(&source, "res://test.gd"))
+            let check = if lowered { gdanalyzer::check_like_godot_tests_lowered } else { gdanalyzer::check_like_godot_tests };
+            let actual = std::panic::catch_unwind(|| check(&source, "res://test.gd"))
                 .unwrap_or_else(|_| "PANIC\n".into());
             let pass = actual == expected;
             let status_pass = actual.lines().next() == expected.lines().next();

@@ -199,7 +199,7 @@ pub fn annotation_applies_to(name: &str, targets: u32) -> bool {
     annotation_info(name).is_some_and(|a| a.4 & targets != 0)
 }
 
-fn capitalize(s: &str) -> String {
+pub(crate) fn capitalize(s: &str) -> String {
     // String::capitalize for the member kinds used here ("variable", ...).
     let mut c = s.chars();
     match c.next() {
@@ -208,7 +208,7 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-fn local_kind_name(kind: LocalKind) -> &'static str {
+pub(crate) fn local_kind_name(kind: LocalKind) -> &'static str {
     match kind {
         LocalKind::Parameter => "parameter",
         LocalKind::Constant => "constant",
@@ -347,7 +347,7 @@ impl Parser {
         }
     }
 
-    fn warning_ignore_region(&mut self, annotation: NodeId) {
+    pub(crate) fn warning_ignore_region(&mut self, annotation: NodeId) {
         let is_start = self.annotation_name(annotation) == "@warning_ignore_start";
         let line = self.tree[annotation].start_line;
         for name in self.string_arguments(annotation) {
@@ -429,7 +429,7 @@ impl Parser {
         }
     }
 
-    fn apply_warning_ignores(&mut self, target: NodeId) {
+    pub(crate) fn apply_warning_ignores(&mut self, target: NodeId) {
         for a in self.tree[target].annotations.clone() {
             if self.annotation_name(a) == "@warning_ignore" {
                 self.warning_ignore(a, target);
@@ -990,7 +990,7 @@ impl Parser {
 
     // ---- Members ----
 
-    fn new_assignable(identifier: NodeId) -> Assignable {
+    pub(crate) fn new_assignable(identifier: NodeId) -> Assignable {
         Assignable { identifier, initializer: None, datatype_specifier: None, infer_datatype: false, use_conversion_assign: false, usages: 0 }
     }
 

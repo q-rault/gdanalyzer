@@ -60,6 +60,24 @@ calls and their arguments, subscripts, casts, `await`, lambdas' captures,
 `super`, abstract classes, `@export` checks, getters/setters, return checks,
 the unsafe-* warnings.
 
+## Lowering from gdsyntax (prototype)
+
+`lower.rs` builds the same tree from [gdsyntax](../gdsyntax)'s lossless
+tree instead of gdanalyzer's own tokenizer and parser, so that one port of
+`gdscript_parser.cpp` serves every tool. It does what gdsyntax leaves out on
+purpose: scopes and identifier resolution, names declared twice,
+`@tool`/`@icon`/`@warning_ignore*` bookkeeping, the parser's warnings, and
+Godot's node extents.
+
+```
+./target/release/lowering <godot>/modules/gdscript/tests/scripts          # tree vs gdanalyzer's parser
+./target/release/conformance <godot>/modules/gdscript/tests/scripts --lower
+```
+
+On Godot 4.7.2's 543 test scripts, the lowered tree is the parser's, node
+for node (structure, extents, errors, warnings), and `conformance --lower`
+gives the same results, test by test.
+
 ## Usage
 
 ```

@@ -3,7 +3,9 @@
 
 pub mod analyzer;
 pub mod ast;
+pub mod dump;
 pub mod engine;
+pub mod lower;
 pub mod parser;
 pub mod tokenizer;
 pub mod types;
@@ -15,6 +17,17 @@ pub mod warning;
 pub fn check_like_godot_tests(source: &str, path: &str) -> String {
     let mut parser = parser::Parser::new(source, path);
     let ok = parser.parse();
+    check_parsed(parser, ok)
+}
+
+/// `check_like_godot_tests`, with the tree lowered from gdsyntax's instead
+/// of parsed by gdanalyzer's own parser.
+pub fn check_like_godot_tests_lowered(source: &str, path: &str) -> String {
+    let parser = lower::parse(source, path);
+    check_parsed(parser, true)
+}
+
+fn check_parsed(mut parser: parser::Parser, ok: bool) -> String {
     parser.apply_pending_warnings();
     if !ok || !parser.errors.is_empty() {
         return format!("GDTEST_PARSER_ERROR\n{}\n", parser.errors[0].message);
