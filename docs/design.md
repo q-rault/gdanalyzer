@@ -194,11 +194,22 @@ before and after a change (`just lowering-dump`).
 - In a script with syntax errors, names a syntax error may have lost and
   undeclared names past the first syntax error are not reported, nor are
   errors that hinge on them.
-- Script classes are known by name only (`analyzer::set_global_classes`),
-  not as types; inheritance from scripts is not followed.
-- Over Godot's 543 test scripts, the whole check takes about 25 ms, of
-  which gdsyntax 11 ms and the lowering 7 ms (it took 29 ms before the
-  tree was flattened).
+- Script classes are types only within a project (`project::Project`):
+  analyzed alone, a script knows other scripts' `class_name`s by name
+  only (`analyzer::set_global_classes`), with unknown types. Within a
+  project, the scripts a script extends or preloads are analyzed on demand
+  and cached; in a dependency cycle, what comes from the script still
+  being analyzed has an unknown type, where Godot resolves it in stages.
+  Autoloads are names only, and non-GDScript resources (scenes, textures)
+  are not typed. `gdsyntax::project` has no API for the class map alone,
+  so `Project::open` reads each script's `class_name` with
+  `gdsyntax::project::parse_script`.
+- Enums of scripts are types; an enum with a value the port can't fold
+  (an operator it doesn't evaluate) is an unknown type. Constants hold
+  scalars and strings only, so constant arrays and dictionaries can't be
+  subscripted or folded.
+- Over Godot's 543 test scripts, the lowering takes 7 ms (it took 29 ms
+  before the tree was flattened) and gdsyntax 11 ms.
 
 ## Following Godot
 

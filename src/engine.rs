@@ -6,23 +6,45 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+/// A method or utility function's signature, as the extension API gives it.
+#[derive(Debug, Clone)]
+pub struct Method {
+    /// "void" when it returns nothing, "Variant" when it returns anything.
+    pub ret: String,
+    pub is_static: bool,
+    /// The arguments' types ("int", "Node", "enum::Node.ProcessMode",
+    /// "typedarray::Node", "Variant"...).
+    pub args: Vec<String>,
+    /// How many of the last arguments have a default value.
+    pub defaults: usize,
+    pub is_vararg: bool,
+    /// For a native class's method: virtual. For a built-in type's: const.
+    pub flag: bool,
+}
+
 pub struct NativeClass {
     pub inherits: String,
     pub instantiable: bool,
-    /// name -> (return type, is_static)
-    pub methods: HashMap<String, (String, bool)>,
-    pub properties: HashMap<String, String>,
+    pub methods: HashMap<String, Method>,
+    /// name -> (type, read-only)
+    pub properties: HashMap<String, (String, bool)>,
     pub signals: HashSet<String>,
     pub constants: HashMap<String, i64>,
     pub enums: HashSet<String>,
     pub enum_values: HashSet<String>,
+    /// enum -> its values, in order.
+    pub enum_members: HashMap<String, Vec<(String, i64)>>,
 }
 
 pub struct BuiltinClass {
-    pub methods: HashMap<String, (String, bool)>,
+    pub methods: HashMap<String, Method>,
     pub members: HashMap<String, String>,
     pub constants: HashMap<String, String>,
     pub enums: HashSet<String>,
+    /// enum -> its values, in order.
+    pub enum_members: HashMap<String, Vec<(String, i64)>>,
+    /// Each constructor's argument types.
+    pub constructors: Vec<Vec<String>>,
 }
 
 pub struct Engine {
@@ -35,7 +57,9 @@ pub struct Engine {
     /// Every global enum value, e.g. `KEY_A`, `OK`.
     pub global_enum_values: HashMap<String, (String, i64)>,
     pub global_enums: HashSet<String>,
-    pub utility_functions: HashMap<String, String>,
+    /// Global enum -> its values.
+    pub global_enum_members: HashMap<String, Vec<(String, i64)>>,
+    pub utility_functions: HashMap<String, Method>,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -45,11 +69,53 @@ pub fn engine() -> &'static Engine {
     ENGINE.get_or_init(|| {
         let v: Value = serde_json::from_str(DATA).expect("engine data");
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
-        let methods = |m: &Value| -> HashMap<String, (String, bool)> {
+        let method = |v: &Value, has_static: bool| -> Method {
+            // [ret, static, args, defaults, vararg, flag] or, for utility
+            // functions, [ret, args, vararg].
+            let (args, rest) = if has_static { (&v[2], 3) } else { (&v[1], 2) };
+            Method {
+                ret: s(&v[0]),
+                is_static: has_static && v[1].as_bool().unwrap_or(false),
+                args: args
+                    .as_array()
+                    .map(|a| a.iter().map(s).collect())
+                    .unwrap_or_default(),
+                defaults: if has_static {
+                    v[rest].as_u64().unwrap_or(0) as usize
+                } else {
+                    0
+                },
+                is_vararg: v[if has_static { rest + 1 } else { rest }]
+                    .as_bool()
+                    .unwrap_or(false),
+                flag: has_static && v[rest + 2].as_bool().unwrap_or(false),
+            }
+        };
+        let methods = |m: &Value| -> HashMap<String, Method> {
             m.as_object()
                 .map(|o| {
                     o.iter()
-                        .map(|(k, v)| (k.clone(), (s(&v[0]), v[1].as_bool().unwrap_or(false))))
+                        .map(|(k, v)| (k.clone(), method(v, true)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let enum_members = |m: &Value| -> HashMap<String, Vec<(String, i64)>> {
+            m.as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| {
+                            let mut values: Vec<(String, i64)> = v
+                                .as_object()
+                                .map(|vals| {
+                                    vals.iter()
+                                        .map(|(n, x)| (n.clone(), x.as_i64().unwrap_or(0)))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            values.sort_by_key(|(_, x)| *x);
+                            (k.clone(), values)
+                        })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -78,7 +144,16 @@ pub fn engine() -> &'static Engine {
                     inherits: s(&c["inherits"]),
                     instantiable: c["instantiable"].as_bool().unwrap_or(false),
                     methods: methods(&c["methods"]),
-                    properties: strmap(&c["properties"]),
+                    properties: c["properties"]
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .map(|(k, v)| {
+                                    (k.clone(), (s(&v[0]), v[1].as_bool().unwrap_or(false)))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     signals: names(&c["signals"]),
                     constants: c["constants"]
                         .as_object()
@@ -89,6 +164,7 @@ pub fn engine() -> &'static Engine {
                         })
                         .unwrap_or_default(),
                     enums: names(&c["enums"]),
+                    enum_members: enum_members(&c["enums"]),
                     enum_values: c["enums"]
                         .as_object()
                         .map(|o| {
@@ -97,6 +173,21 @@ pub fn engine() -> &'static Engine {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                },
+            );
+        }
+        // `Object.free()` is bound by ClassDB but absent from the extension
+        // API.
+        if let Some(object) = classes.get_mut("Object") {
+            object.methods.insert(
+                "free".to_string(),
+                Method {
+                    ret: "void".to_string(),
+                    is_static: false,
+                    args: Vec::new(),
+                    defaults: 0,
+                    is_vararg: false,
+                    flag: false,
                 },
             );
         }
@@ -109,6 +200,19 @@ pub fn engine() -> &'static Engine {
                     members: strmap(&b["members"]),
                     constants: strmap(&b["constants"]),
                     enums: names(&b["enums"]),
+                    enum_members: enum_members(&b["enums"]),
+                    constructors: b["constructors"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|c| {
+                                    c.as_array()
+                                        .map(|x| x.iter().map(s).collect())
+                                        .unwrap_or_default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }
@@ -120,6 +224,7 @@ pub fn engine() -> &'static Engine {
                 global_enum_values.insert(k.clone(), (name.clone(), val.as_i64().unwrap_or(0)));
             }
         }
+        let global_enum_members = enum_members(&v["global_enums"]);
         Engine {
             operators,
             classes,
@@ -127,7 +232,15 @@ pub fn engine() -> &'static Engine {
             singletons: names(&v["singletons"]),
             global_enum_values,
             global_enums,
-            utility_functions: strmap(&v["utility_functions"]),
+            global_enum_members,
+            utility_functions: v["utility_functions"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| (k.clone(), method(v, false)))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     })
 }
