@@ -42,6 +42,31 @@ pub fn message(code: &str, s: &[String]) -> String {
         "ASSERT_ALWAYS_FALSE" => "Assert statement will raise an error because the expression is always false.".into(),
         "CONFUSABLE_LOCAL_DECLARATION" => format!("The {} \"{}\" is declared below in the parent block.", a(0), a(1)),
         "CONFUSABLE_LOCAL_USAGE" => format!("The identifier \"{}\" will be shadowed below in the block.", a(0)),
+        "UNTYPED_DECLARATION" => {
+            if a(0) == "Function" {
+                format!("{} \"{}()\" has no static return type.", a(0), a(1))
+            } else {
+                format!("{} \"{}\" has no static type.", a(0), a(1))
+            }
+        }
+        "INFERRED_DECLARATION" => format!("{} \"{}\" has an implicitly inferred static type.", a(0), a(1)),
+        "STATIC_CALLED_ON_INSTANCE" => format!("The function \"{0}()\" is a static function but was called from an instance. Instead, it should be directly called from the type: \"{1}.{0}()\".", a(0), a(1)),
+        "MISSING_TOOL" => "The base class script has the \"@tool\" annotation, but this script does not have it.".into(),
+        "REDUNDANT_STATIC_UNLOAD" => "The \"@static_unload\" annotation is redundant because the file does not have a class with static variables.".into(),
+        "MISSING_AWAIT" => "\"await\" keyword might be desired because the expression is a coroutine.".into(),
+        "DEPRECATED_KEYWORD" => format!("The \"{}\" keyword is deprecated and will be removed in a future release. Please replace it with \"{}\".", a(0), a(1)),
+        "CONFUSABLE_IDENTIFIER" => format!("The identifier \"{}\" has misleading characters and might be confused with something else.", a(0)),
+        "CONFUSABLE_CAPTURE_REASSIGNMENT" => format!("Reassigning lambda capture does not modify the outer local variable \"{}\".", a(0)),
+        "CONFUSABLE_TEMPORARY_MODIFICATION" => {
+            if s.len() > 2 {
+                format!("The built-in property \"{}\" will not be modified as a result of calling the method \"{}()\". Consider assigning the desired value to the property instead, or check the \"{}\" class for a specialized API.", a(1), a(2), a(0))
+            } else {
+                format!("The built-in property \"{}\" will not be modified in the assignment chain. Consider using a temporary variable and assigning it back instead, or check the \"{}\" class for a specialized API.", a(1), a(0))
+            }
+        }
+        "NATIVE_METHOD_OVERRIDE" => format!("The method \"{}()\" overrides a method from native class \"{}\". This won't be called by the engine and may not work as expected.", a(0), a(1)),
+        "GET_NODE_DEFAULT_WITHOUT_ONREADY" => format!("The default value uses \"{}\" which won't return nodes in the scene tree before \"_ready()\" is called. Use the \"@onready\" annotation to solve this.", a(0)),
+        "ONREADY_WITH_EXPORT" => "\"@onready\" will set the default value after \"@export\" takes effect and will override it.".into(),
         _ => format!("<{code}>"),
     }
 }
