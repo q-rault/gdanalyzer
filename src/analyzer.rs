@@ -2275,22 +2275,88 @@ impl<'a> Analyzer<'a> {
         }
         let first = chain[0];
         let name = self.name(first);
-        if !matches!(
+        let local = match self.node(first).kind {
+            Kind::Identifier { suite: Some(s), .. } => self.find_local(s, &name),
+            _ => None,
+        };
+        let mut local_type = None;
+        if let Some(local) = local {
+            if local.kind != LocalKind::Constant {
+                let what = match local.kind {
+                    LocalKind::Parameter => "parameter",
+                    LocalKind::Variable => "variable",
+                    LocalKind::ForVariable => "for loop iterator",
+                    LocalKind::PatternBind => "pattern bind",
+                    LocalKind::Constant => "constant",
+                };
+                self.push_error(
+                    format!("Local {what} \"{name}\" cannot be used as a type."),
+                    first,
+                );
+                return DataType::unknown();
+            }
+            let t = self.dt(local.node);
+            if t.unknown {
+                return DataType::unknown();
+            }
+            if !t.is_set() {
+                // It may be declared below.
+                self.push_error(
+                    format!("Local constant \"{name}\" is not resolved at this point."),
+                    first,
+                );
+                return DataType::unknown();
+            }
+            // A constant holding a script, whatever its declared type.
+            let script = self
+                .assignable(local.node)
+                .and_then(|a| a.initializer)
+                .map(|i| self.dt(i))
+                .filter(|i| i.unknown || (i.is_meta_type && i.kind == TypeKind::Class));
+            if let Some(i) = script {
+                if i.unknown {
+                    return DataType::unknown();
+                }
+                local_type = Some(i);
+            } else if !t.is_meta_type {
+                self.push_error(
+                    format!("Local constant \"{name}\" is not a valid type."),
+                    first,
+                );
+                return DataType::unknown();
+            } else {
+                local_type = Some(t);
+            }
+        } else if !matches!(
             self.node(first).kind,
             Kind::Identifier {
                 source: IdentifierSource::Undefined,
                 ..
             }
         ) {
-            return DataType::unknown(); // A local constant used as a type.
+            return DataType::unknown();
         }
-        if let Kind::Identifier { suite: Some(s), .. } = self.node(first).kind
-            && self.find_local(s, &name).is_some()
-        {
-            return DataType::unknown(); // Local types: not ported.
-        }
-        let mut result = if name == "Variant" {
-            if chain.len() > 1 {
+        let mut result = if let Some(t) = local_type {
+            t
+        } else if name == "Variant" {
+            if chain.len() > 2 {
+                self.push_error(
+                    "Variant only contains enum types, which do not have nested types.",
+                    chain[2],
+                );
+                return DataType::unknown();
+            }
+            if chain.len() == 2 {
+                // A nested global enum (`Variant.Type`).
+                let enum_name = self.name(chain[1]);
+                let qualified = format!("Variant.{enum_name}");
+                if self.e.global_enums.contains(&qualified) {
+                    return self.enum_specifier_type(self.engine_enum_type(&qualified, true));
+                }
+                self.push_error(
+                    format!("Name \"{enum_name}\" is not a nested type of \"Variant\"."),
+                    chain[1],
+                );
                 return DataType::unknown();
             }
             DataType {
@@ -2301,20 +2367,47 @@ impl<'a> Analyzer<'a> {
         } else if name == "void" {
             DataType::builtin(VariantType::Nil, TypeSource::AnnotatedExplicit)
         } else if let Some(t) = VariantType::from_name(&name) {
-            if chain.len() > 1 {
-                return DataType::unknown(); // Built-in enums: not ported.
+            if chain.len() > 2 {
+                self.push_error(
+                    "Built-in types only contain enum types, which do not have nested types.",
+                    chain[2],
+                );
+                return DataType::unknown();
+            }
+            if chain.len() == 2 {
+                let enum_name = self.name(chain[1]);
+                let has_enum = self
+                    .e
+                    .builtins
+                    .get(t.name())
+                    .is_some_and(|b| b.enums.contains(&enum_name));
+                if has_enum {
+                    let e = self.engine_enum_type(&format!("{}.{enum_name}", t.name()), true);
+                    return self.enum_specifier_type(e);
+                }
+                self.push_error(
+                    format!("Name \"{enum_name}\" is not a nested type of \"{name}\"."),
+                    chain[1],
+                );
+                return DataType::unknown();
             }
             DataType::builtin(t, TypeSource::AnnotatedExplicit)
         } else if name == "Object" || self.e.class_exists(&name) {
             DataType::native(&name, TypeSource::AnnotatedExplicit)
         } else if self.is_global_class(&name) {
             self.global_class_meta_type(&name)
-        } else if self.is_autoload(&name)
-            || self.native_enum_in_current_class(&name)
-            || self.e.global_enums.contains(&name)
-        {
-            // Autoloads and enums: not ported.
+        } else if self.is_autoload(&name) {
+            // Autoloads: not ported.
             return DataType::unknown();
+        } else if self.native_enum_in_current_class(&name) {
+            let native = self.dt(self.current_class.unwrap()).native_type;
+            self.native_enum_type(&name, &native, true)
+        } else if self.e.global_enums.contains(&name) {
+            if chain.len() > 1 {
+                self.push_error("Enums cannot contain nested types.", chain[1]);
+                return DataType::unknown();
+            }
+            self.engine_enum_type(&name, true)
         } else {
             let Some(current) = self.current_class else {
                 return DataType::unknown();
@@ -2408,7 +2501,12 @@ impl<'a> Analyzer<'a> {
                         .native_has(result.native_type.clone(), |i| i.enums.contains(&link_name))
                         .is_some()
                     {
-                        return DataType::unknown(); // Native enums: not ported.
+                        if chain.len() > 2 {
+                            self.push_error("Enums cannot contain nested types.", chain[2]);
+                            return DataType::unknown();
+                        }
+                        let e = self.native_enum_type(&link_name, &result.native_type, true);
+                        return self.enum_specifier_type(e);
                     }
                     self.push_error(
                         format!("Could not find type \"{link_name}\" in \"{name}\"."),
@@ -2445,6 +2543,16 @@ impl<'a> Analyzer<'a> {
             }
         }
         result
+    }
+
+    /// An engine enum named as a type: the type of its values.
+    fn enum_specifier_type(&self, meta: DataType) -> DataType {
+        if meta.unknown {
+            return meta;
+        }
+        let mut t = Self::type_from_metatype(&meta);
+        t.type_source = TypeSource::AnnotatedExplicit;
+        t
     }
 
     /// `ClassDB::has_enum(current_class->base_type.native_type, name)`.
