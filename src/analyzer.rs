@@ -1390,13 +1390,22 @@ impl<'a> Analyzer<'a> {
         // Unused variables and signals (`resolve_class_body`).
         for m in &members {
             match &self.node(m.node).kind {
-                Kind::Variable { a, .. } => {
-                    if a.usages == 0 && m.name.starts_with('_') {
-                        self.warn(
-                            a.identifier,
-                            "UNUSED_PRIVATE_CLASS_VARIABLE",
-                            vec![m.name.clone()],
-                        );
+                Kind::Variable {
+                    a,
+                    property,
+                    setter,
+                    getter,
+                    ..
+                } => {
+                    let unused = (a.usages == 0 && m.name.starts_with('_')).then_some(a.identifier);
+                    let accessors = (*property == PropertyStyle::SetGet
+                        && !self.p.has_syntax_errors)
+                        .then_some((*setter, *getter));
+                    if let Some(id) = unused {
+                        self.warn(id, "UNUSED_PRIVATE_CLASS_VARIABLE", vec![m.name.clone()]);
+                    }
+                    if let Some((setter, getter)) = accessors {
+                        self.check_property_accessors(class, m.node, setter, getter);
                     }
                 }
                 Kind::Signal {
@@ -1412,6 +1421,151 @@ impl<'a> Analyzer<'a> {
 
         self.current_class = prev_class;
         self.current_function = prev_function;
+    }
+
+    /// `resolve_class_body`: the types of the functions a property names
+    /// with `set = f, get = g`.
+    fn check_property_accessors(
+        &mut self,
+        class: NodeId,
+        variable: NodeId,
+        setter: Option<NodeId>,
+        getter: Option<NodeId>,
+    ) {
+        let var_type = self.dt(variable);
+        if var_type.unknown || !Self::checkable(&var_type) {
+            return;
+        }
+        let function_named = |this: &Self, id: NodeId| {
+            let name = this.name(id);
+            let f = this
+                .p
+                .tree
+                .class(class)
+                .get_member(&name)
+                .filter(|m| m.kind == MemberKind::Function)
+                .map(|m| m.node);
+            (name, f)
+        };
+        let mut valid_getter = None;
+        if let Some(g) = getter {
+            match function_named(self, g) {
+                (name, None) => self.push_error(format!("Getter \"{name}\" not found."), variable),
+                (name, Some(f)) => {
+                    let fd = self.p.tree.function(f);
+                    let has_params = !fd.parameters.is_empty();
+                    let ret = if fd.return_type.is_some() {
+                        let mut t = self.dt(f);
+                        t.is_meta_type = false;
+                        Some(t)
+                    } else {
+                        fd.body.and_then(|b| self.inferred_suite_type(b))
+                    };
+                    match ret {
+                        Some(t) if t.unknown || !Self::checkable(&t) => {}
+                        _ if has_params => self.push_error(
+                            format!("Function \"{name}\" cannot be used as getter because of its signature."),
+                            variable,
+                        ),
+                        // No return type nor typed return: Variant, accepted.
+                        None => valid_getter = Some(DataType::variant()),
+                        Some(t) if t.has_no_type() => self.push_error(
+                            format!("Function \"{name}\" cannot be used as getter because of its signature."),
+                            variable,
+                        ),
+                        Some(t) if !self.is_type_compatible(&var_type, &t, true) => self.push_error(
+                            format!("Function with return type \"{t}\" cannot be used as getter for a property of type \"{var_type}\"."),
+                            variable,
+                        ),
+                        Some(t) => {
+                            if var_type.builtin_type == VariantType::Int
+                                && t.builtin_type == VariantType::Float
+                            {
+                                self.warn(variable, "NARROWING_CONVERSION", vec![]);
+                            }
+                            valid_getter = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+        let mut valid_setter = None;
+        if let Some(st) = setter {
+            match function_named(self, st) {
+                (name, None) => self.push_error(format!("Setter \"{name}\" not found."), variable),
+                (name, Some(f)) => {
+                    let params = self.p.tree.function(f).parameters.clone();
+                    if params.len() != 1 {
+                        self.push_error(
+                            format!("Function \"{name}\" cannot be used as setter because of its signature."),
+                            variable,
+                        );
+                    } else {
+                        let pt = self.dt(params[0]);
+                        if pt.unknown || !Self::checkable(&pt) {
+                        } else if !self.is_type_compatible(&var_type, &pt, true) {
+                            self.push_error(
+                                format!("Function with argument type \"{pt}\" cannot be used as setter for a property of type \"{var_type}\"."),
+                                variable,
+                            );
+                        } else {
+                            if var_type.builtin_type == VariantType::Float
+                                && pt.builtin_type == VariantType::Int
+                            {
+                                self.warn(variable, "NARROWING_CONVERSION", vec![]);
+                            }
+                            valid_setter = Some(pt);
+                        }
+                    }
+                }
+            }
+        }
+        if var_type.is_variant()
+            && let (Some(g), Some(st)) = (valid_getter, valid_setter)
+            && !self.is_type_compatible(&g, &st, true)
+        {
+            self.push_error(
+                format!(
+                    "Getter with type \"{g}\" cannot be used along with setter of type \"{st}\"."
+                ),
+                variable,
+            );
+        }
+    }
+
+    /// The type Godot infers for a function body without a return type
+    /// (`decide_suite_type`): that of the last `return`, `if`, `for` or
+    /// `while`, an `if` or loop having its block's (checked against Godot
+    /// 4.7.2). `None` when it has none; an unknown type when the port can't
+    /// tell.
+    fn inferred_suite_type(&self, suite: NodeId) -> Option<DataType> {
+        let Kind::Suite(data) = &self.node(suite).kind else {
+            return Some(DataType::unknown());
+        };
+        let mut result = None;
+        for &stmt in &data.statements {
+            result = match &self.node(stmt).kind {
+                Kind::Return { value: None, .. } => Some(DataType::builtin(
+                    VariantType::Nil,
+                    TypeSource::AnnotatedExplicit,
+                )),
+                Kind::Return { value: Some(v), .. } => {
+                    Some(self.dt(*v)).filter(|t| t.is_set() || t.unknown)
+                }
+                Kind::If { true_block, .. } => true_block.and_then(|b| self.inferred_suite_type(b)),
+                Kind::For { loop_body, .. } | Kind::While { loop_body, .. } => {
+                    loop_body.and_then(|b| self.inferred_suite_type(b))
+                }
+                Kind::Match { .. } => Some(DataType::unknown()),
+                _ => continue,
+            };
+        }
+        result.map(|mut t| {
+            if !t.unknown {
+                t.type_source = TypeSource::Inferred;
+            }
+            t
+        })
     }
 
     /// The end of `resolve_class_interface`: a class that isn't abstract

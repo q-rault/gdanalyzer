@@ -422,3 +422,22 @@ fn enum_values_are_indices() {
     let out = check(&p, "res://main.gd");
     assert!(!out.contains("ERROR"), "{out}");
 }
+
+#[test]
+fn getter_type_is_the_last_return() {
+    // Checked against Godot 4.7.2: the last `return`, `if` or loop decides
+    // the type of a getter without a return type.
+    let ok = "extends Node\n\nvar p: int:\n\tget = g\n\nfunc g():\n\tif true:\n\t\treturn \"x\"\n\treturn 1\n";
+    let p = project(&[("res://ok.gd", ok)]);
+    assert!(!check(&p, "res://ok.gd").contains("ERROR"));
+    let ok2 = "extends Node\n\nvar p: int:\n\tget = g\n\nfunc g():\n\treturn \"x\"\n\treturn 1\n";
+    let p = project(&[("res://ok2.gd", ok2)]);
+    assert!(!check(&p, "res://ok2.gd").contains("ERROR"));
+    let bad = "extends Node\n\nvar p: int:\n\tget = g\n\nfunc g():\n\tif true:\n\t\tpass\n\treturn \"x\"\n";
+    let p = project(&[("res://bad.gd", bad)]);
+    let out = check(&p, "res://bad.gd");
+    assert!(
+        out.contains("Function with return type \"String\" cannot be used as getter for a property of type \"int\"."),
+        "{out}"
+    );
+}
