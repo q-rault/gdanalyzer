@@ -35,18 +35,19 @@ project-level uses need script classes and inheritance first.
 
 ## Next steps
 
-1. Keep a pointer into gdsyntax's tree (`SyntaxNodePtr` or `TextRange`) in
-   each node, for exact spans.
-2. Optimize the lowering: one walk per node, no repeated token searches.
+1. Done: each node keeps its exact span (`Node::span`, a `TextRange` in
+   gdsyntax's tree).
+2. Done: the lowering walks a flattened tree once (7 ms instead of 29 ms
+   over Godot's tests).
 3. Carry on with the analyzer: native and built-in enums as types
    (`Node.ProcessMode`, `Vector3.Axis`), constant arrays and dictionaries
    (for constant subscripts), literal element types of typed arrays and
    dictionaries, `await`, abstract classes and method overrides, `@export`
    checks (script classes, calls, enums, subscripts, casts and returns are
    done).
-4. Lower gdsyntax's `Error` nodes to *unknown* types, so that code being
-   typed can be analyzed. This also reports a scope error placed before a
-   syntax error first, as Godot does.
+4. Done: gdsyntax's `Error` nodes are lowered to *unknown* types, so code
+   being typed is analyzed, and a scope error placed before a syntax error
+   is reported first, as Godot does.
 
 ## What is ported
 

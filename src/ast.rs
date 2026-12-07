@@ -4,6 +4,7 @@
 
 use crate::types::DataType;
 use crate::variant::Variant;
+pub use gdsyntax::rowan::{TextRange, TextSize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -182,6 +183,14 @@ pub struct FunctionData {
     pub is_static: bool,
     pub is_coroutine: bool,
     pub source_lambda: Option<NodeId>,
+    /// gdanalyzer only: a syntax error breaks the signature (`func f(a, :`),
+    /// so its parameters may not be the ones meant: calls to it can't be
+    /// checked against them.
+    pub broken_signature: bool,
+    /// gdanalyzer only: a syntax error inside or right after the function
+    /// may have cut its body short (an unexpected indent ends it), so what
+    /// its body lacks (a `return`) can't be checked.
+    pub body_may_be_cut: bool,
     pub resolved_signature: bool,
     pub resolved_body: bool,
 }
@@ -279,6 +288,16 @@ pub enum Kind {
     Enum {
         identifier: Option<NodeId>,
         values: Vec<EnumValue>,
+    },
+    /// gdanalyzer only: an expression a syntax error breaks (`1 +`,
+    /// `foo(a,, b)`), or one that may depend on code a syntax error
+    /// swallowed. It has an unknown type, so no check involves it, and
+    /// holds what could be lowered of it (its operands, the arguments of a
+    /// call...), for their spans and the usages of what they name. Godot
+    /// doesn't analyze a script with syntax errors; gdanalyzer does, but
+    /// reports nothing about the broken parts.
+    Error {
+        children: Vec<NodeId>,
     },
     For {
         variable: Option<NodeId>,
@@ -397,6 +416,20 @@ pub struct Node {
     pub start_column: i32,
     pub end_line: i32,
     pub end_column: i32,
+    /// The bytes of the source the node was lowered from: the range of
+    /// that gdsyntax node or token, without the comments, whitespace,
+    /// newlines and statement-ending semicolons around it (`syntax.root().covering_element(span)` finds it
+    /// back). Unlike the line and column extents above, which reproduce
+    /// Godot's, it is exact: a binary operation spans its operands, a
+    /// declaration its annotations on the same line, a parenthesized
+    /// expression its parentheses (but `(a)` lowers to `a`, which spans
+    /// `a` only). Nodes Godot's parser adds have the span of what they
+    /// stand for: an `elif`'s `else` block and the `if` in it span from
+    /// `elif` to the end of the chain, a `not in` or `is not` negation spans
+    /// the whole test, an inline setter or getter spans its accessor. An
+    /// empty body (a function without one, an `EMPTY_FILE` script) has an
+    /// empty span where it would start.
+    pub span: TextRange,
     pub annotations: Vec<NodeId>,
     pub datatype: DataType,
     // ExpressionNode
@@ -416,6 +449,7 @@ impl Node {
                 | Kind::Call { .. }
                 | Kind::Cast { .. }
                 | Kind::Dictionary { .. }
+                | Kind::Error { .. }
                 | Kind::GetNode { .. }
                 | Kind::Identifier { .. }
                 | Kind::Lambda { .. }
@@ -450,6 +484,7 @@ impl Tree {
             start_column: -1,
             end_line: -1,
             end_column: -1,
+            span: TextRange::default(),
             annotations: Vec::new(),
             datatype: DataType::default(),
             reduced: false,

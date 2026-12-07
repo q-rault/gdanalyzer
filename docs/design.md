@@ -43,10 +43,9 @@ syntax goes in `lower.rs`.
 
 ## The lowering (`src/lower.rs`)
 
-`lower::parse(source, path)` runs `gdsyntax::parse`. A script with syntax
-errors gets gdsyntax's errors and nothing else, as Godot does not analyze a
-script that does not parse. Otherwise it builds the tree Godot's parser
-builds, and does what gdsyntax leaves out on purpose:
+`lower::parse(source, path)` runs `gdsyntax::parse`, then `lower::lower`
+builds the tree Godot's parser builds, and does what gdsyntax leaves out on
+purpose:
 
 - each block's locals, identifiers resolved to them at parse time, and
   their usage counts;
@@ -58,6 +57,9 @@ builds, and does what gdsyntax leaves out on purpose:
   `STANDALONE_TERNARY`, `RETURN_VALUE_DISCARDED`, `UNREACHABLE_CODE`,
   `UNREACHABLE_PATTERN`;
 - Godot's node extents, which the lines of warnings depend on.
+
+Scripts with syntax errors are lowered too (see below), so code being typed
+is analyzed.
 
 `src/script.rs` holds the result (`ParsedScript`: tree, errors, warnings,
 ignored lines) and the annotation rules the lowering and the analyzer share.
@@ -83,12 +85,91 @@ Godot's nodes do not span what the syntax tree's nodes span:
   goes to the next statement or member, even outside that block, as Godot
   keeps annotations on a stack.
 
+### One walk
+
+Walking rowan's tree allocates a cursor for every node and token visited,
+and the extents look at the same tokens many times: a node's first and last
+tokens, those of its parent, the token before a type. So `lower/flat.rs`
+first flattens gdsyntax's tree, walking rowan's green tree once without
+cursors: every node and token in one array, in source order, each node
+with the end of its subtree and each token with its line and column. The
+lowering then visits each syntax node once, and finds a node's start, end
+and span in one look at its first tokens and one at its last ones
+(`Lowerer::bounds`). `just lowering-dump` and `cargo run --release --bin
+lowering -- time` check that a change to the lowering leaves its output
+byte-identical and how long it takes.
+
+### Spans
+
+Besides Godot's extents, each node keeps `span`, the exact bytes of the
+source it was lowered from: the range of that gdsyntax node or token without
+the comments, whitespace, newlines and statement-ending semicolons around
+it. `lower::lower` takes the
+gdsyntax tree, which the caller keeps, and `covering_element(span)` finds
+the syntax node back: hover, rename and fixes need that link.
+
+A span is a `TextRange`, not a `SyntaxNodePtr`. Many of Godot's nodes come
+from tokens (declared names, attribute names, a type's chain), which a
+`SyntaxNodePtr` cannot point at, and some have no syntax node at all: an
+`elif`'s `else` block, the negation of `not in`, inline accessors. A range
+is also `Copy` and `Send` and holds no part of rowan's tree, so the parsed
+script stays `Send`; the syntax kind a pointer would add is there when the
+range is resolved. Nodes Godot adds span what they stand for (see
+`ast::Node::span`).
+
+### Syntax errors
+
+Godot does not analyze a script that does not parse; gdanalyzer does, as an
+editor needs. gdsyntax's recovery leaves `ERROR` nodes and nodes missing a
+part (a broken node: the innermost node around an error, or one that leaves
+a bracket open, and up through its parts, such as a parameter list to its
+function or an argument list to its call).
+
+- **Error nodes.** An erroneous expression becomes `Kind::Error`, a
+  gdanalyzer-only kind: an *unknown* type, holding the sub-expressions that
+  could be lowered (so their own errors are still found). A missing block is
+  an empty one, a broken or lost type an `Error` type node (not no type,
+  which would make a declaration untyped), a function with a broken
+  signature has `FunctionData::broken_signature`, and one whose body a
+  syntax error inside or right after it may have cut short has
+  `FunctionData::body_may_be_cut` (the analyzer then doesn't ask for a
+  `return` on every path). The analyzer reports nothing that hinges on an
+  `Error`: it is unknown, and a `return` of one in a `void` function may be
+  a cut-off call.
+- **Lost names.** Recovery can swallow a declaration or move code to
+  another block or class (an unexpected indent ends a block; a stray
+  parenthesis turns the rest of the file into one expression). So that the
+  analysis adds no error a syntax error caused, `Flat::mark_errors` lists
+  the names it may have lost: names in `ERROR` nodes and broken nodes, every
+  declared name, tokens left straight in a block, the words of strings in
+  broken code or spanning lines (a stray quote pairs with a later string's
+  opening one; the damage then starts at that string), keywords taken as
+  names, names in the body of a function with a broken signature. An
+  identifier that does not resolve is an `Error` if its name is lost or if
+  it comes after the first syntax error; so is a local past the first
+  syntax error whose name is lost (a function turned into a lambda declares
+  its parameters there), `self` and `super` calls past it (they may be in
+  another class), and an `extends` that may have lost its base. Undeclared
+  names before the first syntax error are still reported.
+- **Order.** Godot reports errors in the order of its single parse. The
+  lowering tags each of its errors with how far its walk has come
+  (`Lowerer::reached`, called after each member, statement, parameter...),
+  and `merge_errors` puts the syntax errors before that point first. A
+  scope error placed before a syntax error is reported first.
+
+It is checked by injecting garbage lines (41 kinds) into the scripts Godot
+accepts, each analyzed in the project of Godot's tests at its own path (so
+preloads and script classes resolve): `tests/syntax_errors.rs` runs 7,140
+of them, and 142,800 were run during development, with no panic and no
+analyzer error.
+
 ### Pitfalls
 
 - Godot treats `PI`, `TAU`, `INF` and `NAN` as identifiers, not literals.
 - rowan's `first_token`, `last_token`, `next_token` and `prev_token` stop at
-  empty nodes (an empty block, a parameter ending in one): the lowering uses
-  `token_at_offset`, with a fallback that walks the subtree.
+  empty nodes (an empty block, a parameter ending in one). The flattened
+  tree (below) has no such case: a node's tokens are the tokens between it
+  and the end of its subtree.
 - `preload`'s path and `assert`'s arguments sit under an argument list.
 - A name can be a keyword token: `var match`, `when`, the built-in
   constants.
@@ -113,15 +194,16 @@ node by node (structure, extents, errors, warnings) on Godot's 543 test
 scripts, about 1,000 scripts of real projects (the gdUnit4 and GUT addons
 among them) and 6,000 randomly edited ones: identical, with no panic, except
 3 edited scripts with a scope error (a name declared twice) before a syntax
-error. Godot reports the scope error; gdanalyzer, which lowers only
-error-free trees, reports gdsyntax's syntax error. Both reject the script.
-The comparison tool (`src/bin/lowering.rs`) is in the git history, at
-3f3a67e.
+error, which gdanalyzer, lowering only error-free trees then, did not report
+first. It now does. The comparison tool is in the git history, at 3f3a67e;
+`src/bin/lowering.rs` now dumps everything the lowering builds, to compare
+before and after a change (`just lowering-dump`).
 
 ## Limits
 
-- Only error-free scripts are lowered, so code being typed is not analyzed,
-  and a scope error placed before a syntax error is not reported first.
+- In a script with syntax errors, names a syntax error may have lost and
+  undeclared names past the first syntax error are not reported, nor are
+  errors that hinge on them.
 - Script classes are types only within a project (`project::Project`):
   analyzed alone, a script knows other scripts' `class_name`s by name
   only (`analyzer::set_global_classes`), with unknown types. Within a
@@ -136,9 +218,8 @@ The comparison tool (`src/bin/lowering.rs`) is in the git history, at
   (an operator it doesn't evaluate) is an unknown type. Constants hold
   scalars and strings only, so constant arrays and dictionaries can't be
   subscripted or folded.
-- The lowering is not optimized: over Godot's 543 test scripts, the whole
-  check takes about 47 ms, of which gdsyntax 11 ms and the lowering about
-  29 ms, as it walks rowan nodes repeatedly.
+- Over Godot's 543 test scripts, the lowering takes 7 ms (it took 29 ms
+  before the tree was flattened) and gdsyntax 11 ms.
 
 ## Following Godot
 
