@@ -1153,7 +1153,9 @@ impl<'a> Analyzer<'a> {
         if let Some(owner) =
             self.native_has(native.to_string(), |i| i.properties.contains_key(name))
         {
-            let t = self.type_from_engine(&self.e.classes[&owner].properties[name].0);
+            let (ty, read_only) = self.e.classes[&owner].properties[name].clone();
+            let mut t = self.type_from_engine(&ty);
+            t.is_read_only = read_only;
             return hit(HitKind::NativeProperty, t);
         }
         if self
@@ -2511,10 +2513,7 @@ impl<'a> Analyzer<'a> {
                 && !specified.container_element_types.is_empty()
                 && init_kind_is_container
             {
-                // `update_array_literal_element_type`: not ported, the literal takes the type.
-                let mut t = specified.clone();
-                t.unknown = true;
-                self.set_dt(init, t);
+                self.update_literal_element_types(init, &specified);
             }
             let init_constant =
                 self.node(init).is_constant || self.opaque_constants.contains(&init);
@@ -2611,6 +2610,78 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `update_const_expression_builtin_type`, for built-in and enum types.
+    /// `update_array_literal_element_type` and
+    /// `update_dictionary_literal_element_type`: an array or dictionary
+    /// literal takes the element types of `container`, its elements are
+    /// checked against them.
+    fn update_literal_element_types(&mut self, literal: NodeId, container: &DataType) {
+        let elements: Vec<(Option<NodeId>, Option<NodeId>)> = match &self.node(literal).kind {
+            Kind::Array { elements } if container.has_container_element_type(0) => {
+                elements.iter().map(|&e| (Some(e), None)).collect()
+            }
+            Kind::Dictionary { elements, .. } if !container.container_element_types.is_empty() => {
+                elements.clone()
+            }
+            _ => return,
+        };
+        let is_dict = matches!(self.node(literal).kind, Kind::Dictionary { .. });
+        let mut key = container.get_container_element_type_or_variant(0);
+        key.container_element_types.clear();
+        let mut value = container.get_container_element_type_or_variant(1);
+        value.container_element_types.clear();
+        if key.unknown || value.unknown || !Self::checkable(&key) || !Self::checkable(&value) {
+            let mut t = container.clone();
+            t.unknown = true;
+            return self.set_dt(literal, t);
+        }
+        let container_name = if is_dict {
+            format!("Dictionary[{key}, {value}]")
+        } else {
+            format!("Array[{key}]")
+        };
+        for (k, v) in elements {
+            for (element, expected, what) in [
+                (k, &key, if is_dict { "a key" } else { "an element" }),
+                (v, &value, "a value"),
+            ] {
+                let Some(element) = element else {
+                    continue;
+                };
+                if self.node(element).is_constant || self.opaque_constants.contains(&element) {
+                    self.update_const_expression_builtin_type(element, expected, "include");
+                }
+                let actual = self.dt(element);
+                if actual.unknown
+                    || !Self::checkable(&actual)
+                    || actual.has_no_type()
+                    || actual.is_variant()
+                    || !actual.is_hard_type()
+                {
+                    continue;
+                }
+                if !self.is_type_compatible_at(expected, &actual, true, literal)
+                    && !self.is_type_compatible(&actual, expected, false)
+                {
+                    let place = if is_dict { "a dictionary" } else { "an array" };
+                    self.push_error(
+                        format!("Cannot have {what} of type \"{actual}\" in {place} of type \"{container_name}\"."),
+                        element,
+                    );
+                    return;
+                }
+            }
+        }
+        let mut t = self.dt(literal);
+        if t.unknown {
+            return;
+        }
+        t.set_container_element_type(0, key);
+        if is_dict {
+            t.set_container_element_type(1, value);
+        }
+        self.set_dt(literal, t);
+    }
+
     fn update_const_expression_builtin_type(&mut self, expr: NodeId, ty: &DataType, usage: &str) {
         self.update_const_expression(expr, ty, usage, false);
     }
@@ -3296,6 +3367,12 @@ impl<'a> Analyzer<'a> {
                 self.p.tree[expr].reduced_value = self.node(o).reduced_value.clone();
             }
         }
+        if matches!(
+            self.node(o).kind,
+            Kind::Array { .. } | Kind::Dictionary { .. }
+        ) {
+            self.update_literal_element_types(o, &ct);
+        }
         if ct.is_variant() {
             return;
         }
@@ -3367,6 +3444,16 @@ impl<'a> Analyzer<'a> {
                     }
                     void()
                 } else {
+                    if let Some(e) = &expected
+                        && !e.unknown
+                        && matches!(
+                            self.node(v).kind,
+                            Kind::Array { .. } | Kind::Dictionary { .. }
+                        )
+                    {
+                        let e = e.clone();
+                        self.update_literal_element_types(v, &e);
+                    }
                     if let Some(e) = &expected
                         && e.is_hard_type()
                         && self.node(v).is_constant
@@ -4183,11 +4270,43 @@ impl<'a> Analyzer<'a> {
                 return self.set_dt(expr, DataType::unknown());
             }
         }
+        if assignee_type.is_read_only && !assignee_type.unknown {
+            self.push_error("Cannot assign a new value to a read-only property.", a);
+            return self.set_dt(expr, DataType::unknown());
+        }
+        // A value-type member of a read-only property (`body.center.x`).
+        let mut sub = Some(a);
+        while let Some(s) = sub
+            && let Kind::Subscript { base: Some(b), .. } = self.node(s).kind
+        {
+            let bt = self.dt(b);
+            if bt.unknown || !bt.is_hard_type() || !bt.is_read_only {
+                break;
+            }
+            if bt.kind == TypeKind::Builtin
+                && !matches!(
+                    bt.builtin_type,
+                    VariantType::Object | VariantType::Array | VariantType::Dictionary
+                )
+            {
+                self.push_error("Cannot assign a new value to a read-only property.", a);
+                return self.set_dt(expr, DataType::unknown());
+            }
+            sub = Some(b);
+        }
         if assignee_type.unknown {
             return self.set_dt(expr, DataType::unknown());
         }
         if !Self::checkable(&assignee_type) {
             return self.set_dt(expr, DataType::unknown());
+        }
+        if assignee_type.is_hard_type()
+            && matches!(
+                self.node(v).kind,
+                Kind::Array { .. } | Kind::Dictionary { .. }
+            )
+        {
+            self.update_literal_element_types(v, &assignee_type);
         }
         if operation == AssignOp::None && assignee_type.is_hard_type() && self.node(v).is_constant {
             self.update_const_expression_builtin_type(v, &assignee_type, "assign");
