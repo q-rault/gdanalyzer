@@ -220,9 +220,14 @@ before and after a change (`just lowering-dump`).
   scalars, strings and arrays (folded only in `const` initializers, as
   Godot does); dictionaries and other constant values are opaque: known
   to be constant, not folded.
-- Cyclic references are reported within a script; a cycle through a
-  member of another script is not ("Could not resolve external class
-  member").
+- Cyclic references are reported within a script. Through another
+  script, a member of its main class reached by an attribute (`S.x`,
+  where `S` is a preload, a constant holding one or a `class_name`) is
+  reported when resolving it there reaches a member being resolved here
+  ("Could not resolve external class member"): the other script, analyzed
+  first, remembers which of its members reached this script
+  (`ParsedScript::external_waits`). Other cycles between scripts leave
+  the types unknown.
 - Confusable identifiers use Unicode's data from `unicode-security`
   (skeletons and restriction levels), where Godot uses ICU's spoof
   checker: a newer Unicode version may judge a rare name differently.

@@ -39,11 +39,7 @@ project-level uses need script classes and inheritance first.
    gdsyntax's tree).
 2. Done: the lowering walks a flattened tree once (7 ms instead of 29 ms
    over Godot's tests).
-3. Done: 495 of Godot's 496 analyzer tests match exactly. The one left
-   (`analyzer/errors/cyclic_reference.gd`, line 31) is a cycle through a
-   member of another script ("Could not resolve external class member"):
-   it needs the cross-script resolution state, and a wrong guess there
-   would be a false error.
+3. Done: all 496 of Godot's analyzer tests match exactly.
 4. Done: gdsyntax's `Error` nodes are lowered to *unknown* types, so code
    being typed is analyzed, and a scope error placed before a syntax error
    is reported first, as Godot does.
@@ -81,8 +77,7 @@ project-level uses need script classes and inheritance first.
   `ENUM_VARIABLE_WITHOUT_DEFAULT`), confusable identifiers, temporary
   modifications and capture reassignments warnings; constant arrays and
   utility functions on constants; getter and setter types; local
-  constants as types; abstract native classes; cyclic references within
-  a script.
+  constants as types; abstract native classes; cyclic references, within
+  a script and through a member of another script.
 
-Not ported yet: cycles through members of other scripts, autoloads as
-types, non-GDScript resources.
+Not ported yet: autoloads as types, non-GDScript resources.

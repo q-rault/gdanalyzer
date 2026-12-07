@@ -179,6 +179,12 @@ impl Project {
         Some(script)
     }
 
+    /// Whether the script at `path` is being analyzed: a dependency cycle
+    /// reached it again.
+    pub(crate) fn is_in_progress(&self, path: &str) -> bool {
+        matches!(self.cache.borrow().get(path), Some(Slot::InProgress))
+    }
+
     /// Parses and analyzes a script of this project, with its pending
     /// warnings applied, and tells whether it parsed (only a script that
     /// parses is analyzed). Scripts it depends on are taken from the cache.

@@ -127,6 +127,10 @@ pub struct ParsedScript {
     pub(crate) eof_line: i32,
     pub head: Option<NodeId>,
     pub script_path: String,
+    /// Members of the main class whose resolution reached a member of a
+    /// script still being analyzed (a dependency cycle): member name →
+    /// (that script's path, the member it reached).
+    pub(crate) external_waits: std::collections::HashMap<String, Vec<(String, String)>>,
 }
 
 impl ParsedScript {
@@ -143,6 +147,7 @@ impl ParsedScript {
             has_syntax_errors: false,
             eof_line: 1,
             head: None,
+            external_waits: Default::default(),
             script_path: script_path.to_string(),
         }
     }

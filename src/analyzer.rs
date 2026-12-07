@@ -188,6 +188,9 @@ pub struct Analyzer<'a> {
     inheritance_resolving: HashSet<NodeId>,
     inheritance_resolved: HashSet<NodeId>,
     resolving: HashSet<NodeId>,
+    /// Members of other scripts that could not be resolved because of a
+    /// cycle through this one (`check_external_wait`): reported once.
+    external_failed: HashSet<(String, String)>,
     resolved: HashSet<NodeId>,
     owner_class: HashMap<NodeId, NodeId>,
     /// Constant expressions whose value the port doesn't hold, only the
@@ -475,6 +478,7 @@ impl<'a> Analyzer<'a> {
             inheritance_resolving: HashSet::new(),
             inheritance_resolved: HashSet::new(),
             resolving: HashSet::new(),
+            external_failed: HashSet::new(),
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
             opaque_constants: HashSet::new(),
@@ -1876,6 +1880,94 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Whether the code being analyzed is a lambda's body.
+    /// The script still being analyzed (a dependency cycle) that `expr`
+    /// names: its preload, a constant holding it, or its `class_name`.
+    fn script_in_progress(&self, expr: NodeId, depth: u32) -> Option<String> {
+        let project = self.project?;
+        let path = match &self.node(expr).kind {
+            Kind::Preload { resolved_path, .. } => resolved_path.clone(),
+            Kind::Identifier {
+                name, source_node, ..
+            } => {
+                let member = self
+                    .p
+                    .head
+                    .and_then(|head| self.p.tree.class(head).get_member(name));
+                if source_node.is_none() && member.is_some_and(|m| m.kind != MemberKind::Constant) {
+                    return None;
+                }
+                let constant = source_node.or(member.map(|m| m.node));
+                match constant.and_then(|c| self.assignable(c)) {
+                    Some(a) if matches!(self.node(constant?).kind, Kind::Constant(_)) => {
+                        return self.script_in_progress(a.initializer?, depth.checked_sub(1)?);
+                    }
+                    Some(_) => return None,
+                    None => project.class_path(name)?.to_string(),
+                }
+            }
+            _ => return None,
+        };
+        project.is_in_progress(&path).then_some(path)
+    }
+
+    /// A member of `path`, a script still being analyzed, is reached: Godot
+    /// would resolve it from here, and if it is resolving there, it reports
+    /// a cyclic reference in this script. Remember it for the members of
+    /// the main class being resolved, so that script can tell
+    /// ("Could not resolve external class member", `check_external_wait`).
+    fn wait_on_external(&mut self, path: &str, member: &str) {
+        if self.in_lambda_body() || self.from_lambda_body || path == self.p.script_path {
+            return;
+        }
+        let Some(head) = self.p.head else { return };
+        let names: Vec<String> = self
+            .p
+            .tree
+            .class(head)
+            .members
+            .iter()
+            .filter(|m| self.resolving.contains(&m.node))
+            .map(|m| m.name.clone())
+            .collect();
+        for name in names {
+            let waits = self.p.external_waits.entry(name).or_default();
+            let wait = (path.to_string(), member.to_string());
+            if !waits.contains(&wait) {
+                waits.push(wait);
+            }
+        }
+    }
+
+    /// `resolve_class_member` on a member of another script's main class:
+    /// if resolving it there reaches a member of this script that is
+    /// resolving now, Godot's other analyzer reports a cyclic reference,
+    /// and this one that the member could not be resolved (once).
+    fn check_external_wait(&mut self, c: &ClassRef, member: &str, source: NodeId) {
+        let Some(script) = &c.script else { return };
+        if script.head != Some(c.id) {
+            return;
+        }
+        let Some(waits) = script.external_waits.get(member) else {
+            return;
+        };
+        let Some(head) = self.p.head else { return };
+        let own = &self.p.script_path;
+        let data = self.p.tree.class(head);
+        let cyclic = waits.iter().any(|(path, name)| {
+            path == own
+                && data
+                    .get_member(name)
+                    .is_some_and(|m| self.resolving.contains(&m.node))
+        });
+        let key = (script.script_path.clone(), member.to_string());
+        if cyclic && self.external_failed.insert(key) {
+            self.push_error(
+                format!("Could not resolve external class member \"{member}\"."),
+                source,
+            );
+        }
+    }
+
     fn in_lambda_body(&self) -> bool {
         self.lambda_body_depth > 0
     }
@@ -6433,6 +6525,9 @@ impl<'a> Analyzer<'a> {
     ) -> DataType {
         let bt = self.dt(base);
         if bt.unknown {
+            if let Some(path) = self.script_in_progress(base, 2) {
+                self.wait_on_external(&path, name);
+            }
             return DataType::unknown();
         }
         if bt.kind == TypeKind::Variant && bt.is_hard_type() && bt.is_meta_type && bt.is_pseudo_type
@@ -6571,38 +6666,56 @@ impl<'a> Analyzer<'a> {
                 t.is_constant = true;
                 t
             }
-            TypeKind::Native | TypeKind::Class => match self.lookup_in_class(&bt, name, true) {
-                Lookup::Found(hit) => {
-                    self.apply_hit(attr, &hit);
-                    let t = self.dt(attr);
-                    if self.node(attr).is_constant {
-                        self.p.tree[expr].is_constant = true;
-                        self.p.tree[expr].reduced_value = self.node(attr).reduced_value.clone();
-                        if self.enum_refs.contains(&attr) {
-                            self.enum_refs.insert(expr);
-                        }
-                    }
-                    t
+            TypeKind::Native | TypeKind::Class => {
+                if let Some(c) = self.class_ref(&bt) {
+                    self.check_external_wait(&c, name, attr);
                 }
-                Lookup::NotFound => {
-                    if !bt.is_meta_type || !bt.is_constant {
-                        self.warn(
-                            expr,
-                            "UNSAFE_PROPERTY_ACCESS",
-                            vec![name.to_string(), bt.to_string()],
-                        );
-                    } else {
-                        let shown = Self::type_from_metatype(&bt);
-                        self.push_error(
-                            format!("Cannot find member \"{name}\" in base \"{shown}\"."),
-                            attr,
-                        );
-                    }
-                    variant
-                }
-                Lookup::Unknown => DataType::unknown(),
-            },
+                self.reduce_attribute_in_class(expr, attr, &bt, name, variant)
+            }
             _ => DataType::unknown(),
+        }
+    }
+
+    /// `reduce_attribute` on a class or a native class: the member's lookup.
+    fn reduce_attribute_in_class(
+        &mut self,
+        expr: NodeId,
+        attr: NodeId,
+        bt: &DataType,
+        name: &str,
+        variant: DataType,
+    ) -> DataType {
+        let bt = bt.clone();
+        match self.lookup_in_class(&bt, name, true) {
+            Lookup::Found(hit) => {
+                self.apply_hit(attr, &hit);
+                let t = self.dt(attr);
+                if self.node(attr).is_constant {
+                    self.p.tree[expr].is_constant = true;
+                    self.p.tree[expr].reduced_value = self.node(attr).reduced_value.clone();
+                    if self.enum_refs.contains(&attr) {
+                        self.enum_refs.insert(expr);
+                    }
+                }
+                t
+            }
+            Lookup::NotFound => {
+                if !bt.is_meta_type || !bt.is_constant {
+                    self.warn(
+                        expr,
+                        "UNSAFE_PROPERTY_ACCESS",
+                        vec![name.to_string(), bt.to_string()],
+                    );
+                } else {
+                    let shown = Self::type_from_metatype(&bt);
+                    self.push_error(
+                        format!("Cannot find member \"{name}\" in base \"{shown}\"."),
+                        attr,
+                    );
+                }
+                variant
+            }
+            Lookup::Unknown => DataType::unknown(),
         }
     }
 

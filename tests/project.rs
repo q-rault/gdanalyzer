@@ -441,3 +441,21 @@ fn getter_type_is_the_last_return() {
         "{out}"
     );
 }
+
+#[test]
+fn cycle_through_a_member_of_another_script() {
+    // Checked against Godot 4.7.2: resolving `S.x` reaches `m`, which is
+    // being resolved; from a function's body, `m` is resolved already.
+    let s = "const A = preload(\"res://a.gd\")\nstatic var x = A.m\n";
+    let a = "const S = preload(\"res://s.gd\")\nstatic var m = S.x\n";
+    let p = project(&[("res://s.gd", s), ("res://a.gd", a)]);
+    let out = check(&p, "res://a.gd");
+    assert!(
+        out.contains("Could not resolve external class member \"x\"."),
+        "{out}"
+    );
+    let a = "const S = preload(\"res://s.gd\")\nstatic var m = 1\n\nfunc f():\n\tprint(S.x)\n";
+    let p = project(&[("res://s.gd", s), ("res://a.gd", a)]);
+    let out = check(&p, "res://a.gd");
+    assert!(!out.contains("ERROR"), "{out}");
+}
