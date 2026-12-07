@@ -3209,6 +3209,136 @@ impl<'a> Analyzer<'a> {
         self.static_context = prev_static;
     }
 
+    /// The first half of `resolve_for`: the list, and the iterator's type.
+    fn resolve_for_list(&mut self, list: Option<NodeId>) -> DataType {
+        let Some(l) = list else {
+            return DataType::unknown();
+        };
+        self.reduce_expression(l, false);
+        let variant = DataType {
+            kind: TypeKind::Variant,
+            ..Default::default()
+        };
+        if let Kind::Call {
+            callee: Some(callee),
+            ..
+        } = self.node(l).kind
+            && let Kind::Identifier { name, .. } = &self.node(callee).kind
+            && name == "range"
+        {
+            return DataType::builtin(VariantType::Int, TypeSource::AnnotatedInferred);
+        }
+        let list_type = self.dt(l);
+        if list_type.unknown || !Self::checkable(&list_type) {
+            return DataType::unknown();
+        }
+        let with_source = |mut t: DataType| {
+            t.type_source = list_type.type_source;
+            t
+        };
+        if list_type.is_variant() {
+            return variant;
+        }
+        if list_type.has_container_element_type(0) {
+            let t = list_type.get_container_element_type_or_variant(0);
+            return if t.unknown { t } else { with_source(t) };
+        }
+        if list_type.kind == TypeKind::Builtin
+            && let Some(element) = packed_element_type(list_type.builtin_type)
+        {
+            return with_source(DataType::builtin(element, TypeSource::Undetected));
+        }
+        use VariantType as V;
+        match list_type.builtin_type {
+            V::Int | V::Float | V::String
+                if list_type.kind != TypeKind::Enum || list_type.builtin_type == V::Int =>
+            {
+                with_source(DataType::builtin(
+                    list_type.builtin_type,
+                    TypeSource::Undetected,
+                ))
+            }
+            V::Vector2i | V::Vector3i => {
+                with_source(DataType::builtin(V::Int, TypeSource::Undetected))
+            }
+            V::Vector2 | V::Vector3 => {
+                with_source(DataType::builtin(V::Float, TypeSource::Undetected))
+            }
+            V::Object => {
+                match self.get_function_signature(l, false, &list_type, "_iter_get") {
+                    SigLookup::Found(sig) if !sig.ret.unknown => with_source(sig.ret),
+                    SigLookup::NotFound if list_type.is_hard_type() => {
+                        // Native classes' `_iter_get` is not in the
+                        // extension API: stay silent.
+                        DataType::unknown()
+                    }
+                    _ => DataType::unknown(),
+                }
+            }
+            V::Array | V::Dictionary => variant,
+            _ if !list_type.is_hard_type() => variant,
+            _ => {
+                self.push_error(
+                    format!("Unable to iterate on value of type \"{list_type}\"."),
+                    l,
+                );
+                DataType::unknown()
+            }
+        }
+    }
+
+    /// The second half of `resolve_for`: an iterator with a specified type.
+    fn check_for_variable(
+        &mut self,
+        list: Option<NodeId>,
+        variable_type: &DataType,
+        specified: &DataType,
+        spec: NodeId,
+    ) -> DataType {
+        if specified.unknown || specified.is_variant() {
+            return specified.clone();
+        }
+        if !variable_type.unknown
+            && Self::checkable(variable_type)
+            && !variable_type.is_variant()
+            && variable_type.is_hard_type()
+            && !self.is_type_compatible_at(specified, variable_type, true, spec)
+            && !self.is_type_compatible(variable_type, specified, false)
+        {
+            let list_type = list.map(|l| self.dt(l)).unwrap_or_else(DataType::unknown);
+            self.push_error(
+                format!("Unable to iterate on value of type \"{list_type}\" with variable of type \"{specified}\"."),
+                spec,
+            );
+        }
+        if let Some(l) = list {
+            match self.node(l).kind {
+                Kind::Array { .. } => {
+                    let mut container =
+                        DataType::builtin(VariantType::Array, TypeSource::AnnotatedExplicit);
+                    container.set_container_element_type(0, specified.clone());
+                    self.update_literal_element_types(l, &container);
+                }
+                Kind::Dictionary { .. } => {
+                    let mut container =
+                        DataType::builtin(VariantType::Dictionary, TypeSource::AnnotatedExplicit);
+                    container.set_container_element_type(0, specified.clone());
+                    container.set_container_element_type(
+                        1,
+                        DataType {
+                            kind: TypeKind::Variant,
+                            type_source: TypeSource::AnnotatedExplicit,
+                            ..Default::default()
+                        },
+                    );
+                    self.update_literal_element_types(l, &container);
+                }
+                _ => {}
+            }
+        }
+        specified.clone()
+    }
+
     fn resolve_suite(&mut self, suite: NodeId) {
         let statements = match &self.node(suite).kind {
             Kind::Suite(s) => s.statements.clone(),
@@ -3258,15 +3388,17 @@ impl<'a> Analyzer<'a> {
                 list,
                 loop_body,
             } => {
-                if let Some(l) = list {
-                    self.reduce_expression(l, false);
-                }
-                if let Some(t) = datatype_specifier {
-                    self.resolve_datatype(t);
-                }
+                let variable_type = self.resolve_for_list(list);
                 if let Some(v) = variable {
-                    self.set_dt(v, DataType::unknown());
+                    let mut t = variable_type.clone();
+                    if let Some(spec) = datatype_specifier {
+                        let specified = self.resolve_datatype(spec);
+                        t = self.check_for_variable(list, &variable_type, &specified, spec);
+                    }
+                    self.set_dt(v, t);
                     self.is_shadowing(v, "\"for\" iterator variable", true);
+                } else if let Some(spec) = datatype_specifier {
+                    self.resolve_datatype(spec);
                 }
                 if let Some(b) = loop_body {
                     self.resolve_suite(b);
@@ -3766,7 +3898,21 @@ impl<'a> Analyzer<'a> {
                 }
                 return;
             }
-            IdentifierSource::LocalIterator | IdentifierSource::LocalBind => {
+            IdentifierSource::LocalIterator => {
+                // The iterator's type, set by `resolve_for`.
+                let t = match source_node {
+                    Some(v) => self.dt(v),
+                    None => DataType::unknown(),
+                };
+                let t = if t.is_set() || t.unknown {
+                    t
+                } else {
+                    DataType::unknown()
+                };
+                self.set_dt(id, t);
+                return;
+            }
+            IdentifierSource::LocalBind => {
                 self.set_dt(id, DataType::unknown());
                 return;
             }
