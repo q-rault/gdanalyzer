@@ -2364,6 +2364,7 @@ impl<'a> Analyzer<'a> {
             && !self.p.tree.suite(body).has_return
             && !is_init
             && !fd.is_abstract
+            && !fd.body_may_be_cut
         {
             self.push_error("Not all code paths return a value.", f);
         }
@@ -2593,6 +2594,9 @@ impl<'a> Analyzer<'a> {
                                 self.warn(stmt, "UNSAFE_VOID_RETURN", vec![function_name, called]);
                             }
                         }
+                        // An erroneous expression may be a call cut off by a
+                        // syntax error.
+                        None if matches!(self.node(v).kind, Kind::Error { .. }) => {}
                         None => self.push_error("A void function cannot return a value.", stmt),
                     }
                     void()

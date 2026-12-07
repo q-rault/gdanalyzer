@@ -121,26 +121,36 @@ range is resolved. Nodes Godot adds span what they stand for (see
 
 Godot does not analyze a script that does not parse; gdanalyzer does, as an
 editor needs. gdsyntax's recovery leaves `ERROR` nodes and nodes missing a
-part (a broken node: the innermost node around an error, and up through its
-parts, such as a parameter list to its function).
+part (a broken node: the innermost node around an error, or one that leaves
+a bracket open, and up through its parts, such as a parameter list to its
+function or an argument list to its call).
 
 - **Error nodes.** An erroneous expression becomes `Kind::Error`, a
   gdanalyzer-only kind: an *unknown* type, holding the sub-expressions that
   could be lowered (so their own errors are still found). A missing block is
   an empty one, a broken or lost type an `Error` type node (not no type,
   which would make a declaration untyped), a function with a broken
-  signature has `FunctionData::broken_signature`.
+  signature has `FunctionData::broken_signature`, and one whose body a
+  syntax error inside or right after it may have cut short has
+  `FunctionData::body_may_be_cut` (the analyzer then doesn't ask for a
+  `return` on every path). The analyzer reports nothing that hinges on an
+  `Error`: it is unknown, and a `return` of one in a `void` function may be
+  a cut-off call.
 - **Lost names.** Recovery can swallow a declaration or move code to
   another block or class (an unexpected indent ends a block; a stray
   parenthesis turns the rest of the file into one expression). So that the
   analysis adds no error a syntax error caused, `Flat::mark_errors` lists
   the names it may have lost: names in `ERROR` nodes and broken nodes, every
   declared name, tokens left straight in a block, the words of strings in
-  broken code, keywords taken as names, names in the body of a function
-  with a broken signature. An identifier that does not resolve is an
-  `Error` if its name is lost or if it comes after the first syntax error;
-  so is an `extends` that may have lost its base. Undeclared names before
-  the first syntax error are still reported.
+  broken code or spanning lines (a stray quote pairs with a later string's
+  opening one; the damage then starts at that string), keywords taken as
+  names, names in the body of a function with a broken signature. An
+  identifier that does not resolve is an `Error` if its name is lost or if
+  it comes after the first syntax error; so is a local past the first
+  syntax error whose name is lost (a function turned into a lambda declares
+  its parameters there), `self` and `super` calls past it (they may be in
+  another class), and an `extends` that may have lost its base. Undeclared
+  names before the first syntax error are still reported.
 - **Order.** Godot reports errors in the order of its single parse. The
   lowering tags each of its errors with how far its walk has come
   (`Lowerer::reached`, called after each member, statement, parameter...),
@@ -148,10 +158,10 @@ parts, such as a parameter list to its function).
   scope error placed before a syntax error is reported first.
 
 It is checked by injecting garbage lines (41 kinds) into the scripts Godot
-accepts: `tests/syntax_errors.rs` runs 7,140 of them, with no panic and no
-analyzer error. Of 35,700 run during development, 9 give a false error: an
-`extends` that lost its base falls back to `RefCounted` until the analyzer
-reads `extends_used` with an empty `extends` as an unknown base.
+accepts, each analyzed in the project of Godot's tests at its own path (so
+preloads and script classes resolve): `tests/syntax_errors.rs` runs 7,140
+of them, and 142,800 were run during development, with no panic and no
+analyzer error.
 
 ### Pitfalls
 

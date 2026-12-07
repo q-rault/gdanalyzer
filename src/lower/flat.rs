@@ -40,6 +40,8 @@ pub(crate) struct Flat<'s> {
     lost_names: std::collections::HashSet<&'s str>,
     /// Whether an `ERROR` node holds `extends`.
     extends_lost: bool,
+    /// Where the syntax errors and `ERROR` nodes start, in order.
+    error_starts: Vec<u32>,
     /// Where the first syntax error is: past it, Godot's recovery may have
     /// moved code out of its block or class.
     first_error: u32,
@@ -143,6 +145,7 @@ impl<'s> Flat<'s> {
             lost_names: Default::default(),
             extends_lost: false,
             first_error: u32::MAX,
+            error_starts: vec![],
         };
         if syntax.has_errors() {
             flat.mark_errors(syntax);
@@ -167,11 +170,34 @@ impl<'s> Flat<'s> {
                 .filter(|e| e.kind == ERROR)
                 .map(|e| e.parent),
         );
-        let first_error_node = self.elems.iter().find(|e| e.kind == ERROR).map(|e| e.start);
-        self.first_error = errors
+        // A bracket left open: the error may be reported further on, inside
+        // what follows (`super(` then `print(1)`: the missing `)` is
+        // reported at `print`'s).
+        owners.extend((0..self.elems.len() as u32).filter(|&i| self.unclosed(i)));
+        self.error_starts = errors
             .iter()
             .map(|e| e.range.start as u32)
-            .chain(first_error_node)
+            .chain(
+                self.elems
+                    .iter()
+                    .filter(|e| e.kind == ERROR)
+                    .map(|e| e.start),
+            )
+            .collect();
+        self.error_starts.sort_unstable();
+        // The damage may start before the first error, at a string a stray
+        // quote opened.
+        let stray = self
+            .elems
+            .iter()
+            .find(|e| e.kind == STRING && self.may_be_stray(e.start, e.end))
+            .map(|e| e.start);
+        self.first_error = self
+            .error_starts
+            .first()
+            .copied()
+            .into_iter()
+            .chain(stray)
             .min()
             .unwrap_or(u32::MAX);
         for mut i in owners {
@@ -221,7 +247,8 @@ impl<'s> Flat<'s> {
                 self.extends_lost = true;
             }
             let in_broken = in_error[i] || self.broken[parent];
-            if e.kind == ERROR_TOKEN || in_broken && e.kind == STRING {
+            let stray = e.kind == STRING && self.may_be_stray(e.start, e.end);
+            if e.kind == ERROR_TOKEN || (in_broken || stray) && e.kind == STRING {
                 // Text the tokenizer gave up on (an unterminated string runs
                 // to the end of the file), or a string that may hold code
                 // (a stray quote pairs with a later one): the words in it.
@@ -247,7 +274,11 @@ impl<'s> Flat<'s> {
                 // A named lambda may be a function a syntax error moved
                 // into an expression.
                 let lambda = declared && self.elems[parent].kind == LAMBDA;
-                if in_broken || loose || lambda || in_unsure[i] || declared && in_scope[i] {
+                // A declaration past the first syntax error may be code
+                // recovery moved out of a block or class.
+                let moved = declared && e.start >= self.first_error;
+                if in_broken || loose || lambda || in_unsure[i] || moved || declared && in_scope[i]
+                {
                     self.lost_names
                         .insert(&self.source[e.start as usize..e.end as usize]);
                 }
@@ -259,6 +290,36 @@ impl<'s> Flat<'s> {
     }
 
     /// Whether node `i` has a child node other than `ERROR`.
+    /// Whether node `i` opens a bracket among its own tokens and doesn't
+    /// close it.
+    fn unclosed(&self, i: u32) -> bool {
+        use SyntaxKind::*;
+        let e = &self.elems[i as usize];
+        if e.kind.is_token() {
+            return false;
+        }
+        let (mut open, mut close) = (None, None);
+        let mut child = i + 1;
+        while child <= e.last {
+            let c = &self.elems[child as usize];
+            match c.kind {
+                PARENTHESIS_OPEN | BRACKET_OPEN | BRACE_OPEN if open.is_none() => {
+                    open = Some(c.kind)
+                }
+                PARENTHESIS_CLOSE | BRACKET_CLOSE | BRACE_CLOSE => close = Some(c.kind),
+                _ => {}
+            }
+            child = c.last + 1;
+        }
+        let closing = match open {
+            Some(PARENTHESIS_OPEN) => PARENTHESIS_CLOSE,
+            Some(BRACKET_OPEN) => BRACKET_CLOSE,
+            Some(BRACE_OPEN) => BRACE_CLOSE,
+            _ => return false,
+        };
+        close != Some(closing)
+    }
+
     fn has_statement(&self, i: u32) -> bool {
         let mut child = i + 1;
         while child <= self.elems[i as usize].last {
@@ -296,6 +357,21 @@ impl<'s> Flat<'s> {
     /// Whether an `ERROR` node holds `extends`.
     pub(crate) fn extends_lost(&self) -> bool {
         self.extends_lost
+    }
+
+    /// Whether the string token at `start..end` may run from a stray quote
+    /// to another string's opening one: it spans lines without being
+    /// triple-quoted.
+    fn may_be_stray(&self, start: u32, end: u32) -> bool {
+        let text = &self.source[start as usize..end as usize];
+        let quoted = text.trim_start_matches(['r', '&', '^']);
+        text.contains('\n') && !quoted.starts_with("\"\"\"") && !quoted.starts_with("'''")
+    }
+
+    /// Whether a syntax error starts in `start..=end`.
+    fn has_error_in(&self, start: u32, end: u32) -> bool {
+        let from = self.error_starts.partition_point(|&s| s < start);
+        self.error_starts.get(from).is_some_and(|&s| s <= end)
     }
 
     /// Whether `offset` is past the first syntax error.
@@ -369,6 +445,45 @@ impl<'a> CNode<'a> {
     /// Whether a syntax error breaks this node (see `Flat::broken`).
     pub(crate) fn is_broken(&self) -> bool {
         self.f.broken.get(self.i as usize).is_some_and(|b| *b)
+    }
+
+    /// Whether a syntax error may have cut this node short: one is inside
+    /// it, or between it and the next sibling that recovery left whole (an
+    /// unexpected indent ends a block, and the rest of it follows as
+    /// debris).
+    pub(crate) fn may_be_cut(&self) -> bool {
+        use SyntaxKind::*;
+        let f = self.f;
+        if f.error_starts.is_empty() || self.i == 0 {
+            return false;
+        }
+        let e = &f.elems[self.i as usize];
+        // The next whole sibling, of this node or, when it is the last one
+        // left whole, of its parent (debris after a class or a property).
+        let mut until = f.elems[0].end;
+        let mut node = self.i;
+        'up: while node != 0 {
+            let n = &f.elems[node as usize];
+            let parent = &f.elems[n.parent as usize];
+            let mut j = n.last + 1;
+            while j <= parent.last {
+                let c = &f.elems[j as usize];
+                // `pass` holds no code: what recovery moved may come after.
+                let debris = matches!(c.kind, ERROR | PASS_STMT)
+                    || f.broken.get(j as usize).is_some_and(|b| *b)
+                    || f.has_error_in(c.start, c.end)
+                    || c.kind.is_token()
+                        && !c.kind.is_trivia()
+                        && !matches!(c.kind, NEWLINE | LINE_BREAK | INDENT | DEDENT);
+                if !debris && !c.kind.is_token() {
+                    until = c.start;
+                    break 'up;
+                }
+                j = c.last + 1;
+            }
+            node = n.parent;
+        }
+        f.has_error_in(e.start, until.max(e.end + 1) - 1)
     }
 
     fn last(&self) -> u32 {

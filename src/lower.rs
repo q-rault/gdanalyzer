@@ -445,13 +445,18 @@ impl Lowerer<'_> {
     /// syntax error, where blocks and classes may not be the ones meant.
     fn is_lost(&self, id: NodeId, by_position: bool) -> bool {
         let n = &self.p.tree[id];
+        let Kind::Identifier { name, source, .. } = &n.kind else {
+            return false;
+        };
+        let past = by_position && self.f.after_first_error(n.span.start());
         self.f.has_errors()
-            && matches!(
-                &n.kind,
-                Kind::Identifier { name, source: IdentifierSource::Undefined, .. }
-                    if self.f.is_lost_name(name)
-                        || by_position && self.f.after_first_error(n.span.start())
-            )
+            && match source {
+                IdentifierSource::Undefined => past || self.f.is_lost_name(name),
+                // A local of a block recovery may have changed: the name may
+                // be meant for a declaration it moved (a function turned
+                // into a lambda declares its parameters there).
+                _ => past && self.f.is_lost_name(name),
+            }
     }
 
     /// An identifier that may name something a syntax error swallowed is
@@ -1077,6 +1082,7 @@ impl Lowerer<'_> {
                 let f = self.p.tree.function_mut(function);
                 f.identifier = Some(identifier);
                 f.is_static = is_static;
+                f.body_may_be_cut = accessor.may_be_cut();
             }
             let previous_function = self.current_function;
             self.current_function = Some(function);
@@ -1401,6 +1407,7 @@ impl Lowerer<'_> {
             }
         }
         self.p.tree.function_mut(function).broken_signature = node.is_broken();
+        self.p.tree.function_mut(function).body_may_be_cut = node.may_be_cut();
         if let Some(rt) = child_node(node, RETURN_TYPE).and_then(|r| child_node(&r, TYPE)) {
             let t = self.type_(&rt, true);
             self.p.tree.function_mut(function).return_type = t;
@@ -2137,7 +2144,10 @@ impl Lowerer<'_> {
                 });
                 self.set_ext(s, start, end);
                 self.p.tree[s].span = span;
-                s
+                // Past the first syntax error, `self` may be in another
+                // class than meant.
+                let moved = self.f.after_first_error(span.start());
+                self.wrap_if(moved, s)
             }
             PAREN_EXPR => self.expression(&first_expression(node).unwrap()),
             UNARY_EXPR => {
@@ -2509,11 +2519,12 @@ impl Lowerer<'_> {
                 };
                 self.set_ext(call, s, end);
                 self.p.tree[call].span = span;
-                // A callee that may be in code a syntax error swallowed.
-                let lost = callee.is_some_and(|c| {
-                    matches!(self.p.tree[c].kind, Kind::Error { .. })
-                        || is_super && self.is_lost(c, true)
-                });
+                // A callee that may be in code a syntax error swallowed; a
+                // `super` call past the first syntax error may be in another
+                // class or function than meant.
+                let lost = callee
+                    .is_some_and(|c| matches!(self.p.tree[c].kind, Kind::Error { .. }))
+                    || is_super && self.f.after_first_error(span.start());
                 if lost {
                     return self.wrap_if(true, call);
                 }

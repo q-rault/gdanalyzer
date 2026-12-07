@@ -187,6 +187,10 @@ pub struct FunctionData {
     /// so its parameters may not be the ones meant: calls to it can't be
     /// checked against them.
     pub broken_signature: bool,
+    /// gdanalyzer only: a syntax error inside or right after the function
+    /// may have cut its body short (an unexpected indent ends it), so what
+    /// its body lacks (a `return`) can't be checked.
+    pub body_may_be_cut: bool,
     pub resolved_signature: bool,
     pub resolved_body: bool,
 }
