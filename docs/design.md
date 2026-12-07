@@ -217,8 +217,15 @@ before and after a change (`just lowering-dump`).
 - Enums of scripts and of the engine are types; a script's enum with a
   value the port can't fold
   (an operator it doesn't evaluate) is an unknown type. Constants hold
-  scalars and strings only, so constant arrays and dictionaries can't be
-  subscripted or folded.
+  scalars, strings and arrays (folded only in `const` initializers, as
+  Godot does); dictionaries and other constant values are opaque: known
+  to be constant, not folded.
+- Cyclic references are reported within a script; a cycle through a
+  member of another script is not ("Could not resolve external class
+  member").
+- Confusable identifiers use Unicode's data from `unicode-security`
+  (skeletons and restriction levels), where Godot uses ICU's spoof
+  checker: a newer Unicode version may judge a rare name differently.
 - Over Godot's 543 test scripts, the lowering takes 7 ms (it took 29 ms
   before the tree was flattened) and gdsyntax 11 ms.
 

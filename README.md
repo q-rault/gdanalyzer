@@ -78,15 +78,15 @@ every error and warning with Godot's expected output.
 
 ```text
 category                      exact      status only
-analyzer/errors           14/63           20/63
-analyzer/features        104/107         107/107
-analyzer/warnings         10/24           24/24
-parser/errors             72/76           72/76
+analyzer/errors           62/63           63/63
+analyzer/features        107/107         107/107
+analyzer/warnings         24/24           24/24
+parser/errors             76/76           76/76
 parser/features           85/85           85/85
-parser/warnings           23/27           27/27
-runtime/errors            13/20           20/20
-runtime/features          93/94           94/94
-TOTAL                    414/496         449/496
+parser/warnings           27/27           27/27
+runtime/errors            20/20           20/20
+runtime/features          94/94           94/94
+TOTAL                    495/496         496/496
 false errors (Godot OK, gdanalyzer error): 0
 ```
 

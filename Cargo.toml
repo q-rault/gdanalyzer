@@ -24,3 +24,4 @@ include = [
 [dependencies]
 gdsyntax = "0.1.7"
 serde_json = "1"
+unicode-security = "0.1.3"

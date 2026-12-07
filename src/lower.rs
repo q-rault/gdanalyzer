@@ -85,6 +85,24 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
         source.bytes().filter(|&b| b == b'\n').count() as i32 + 2,
     );
     let flat = Flat::new(syntax);
+    let mut syntax_errors = syntax_errors;
+    // Godot's tokenizer refuses identifiers that look like a keyword.
+    for t in flat.root().tokens().filter(|t| t.kind() == IDENTIFIER) {
+        if let Some(keyword) = crate::confusable::confusable_keyword(t.text()) {
+            let (line, column, _, _) = t.position();
+            let error = ParserError {
+                message: format!(
+                    "Identifier \"{}\" is visually similar to the GDScript keyword \"{keyword}\" and thus not allowed.",
+                    t.text()
+                ),
+                start_line: line as i32,
+                start_column: column as i32,
+            };
+            let at = u32::from(t.text_range().start());
+            let i = syntax_errors.partition_point(|(s, _)| *s <= at);
+            syntax_errors.insert(i, (at, error));
+        }
+    }
     // About one of Godot's nodes for every three syntax elements.
     p.tree.nodes.reserve(flat.len() / 3);
     let mut l = Lowerer {
@@ -628,6 +646,17 @@ impl Lowerer<'_> {
     /// `parse_identifier()`: every identifier, declared names and attribute
     /// names included, is looked up among the locals in scope.
     fn identifier(&mut self, t: &CToken) -> NodeId {
+        let id = self.identifier_ref(t);
+        if crate::confusable::spoof_check(t.text()) {
+            self.p
+                .push_warning(id, "CONFUSABLE_IDENTIFIER", vec![t.text().to_string()]);
+        }
+        id
+    }
+
+    /// An identifier in an expression or a Lua-style key: Godot reads it
+    /// without the check for misleading characters.
+    fn identifier_ref(&mut self, t: &CToken) -> NodeId {
         let name = t.text();
         let id = self.add(Kind::Identifier {
             name: name.to_string(),
@@ -2137,7 +2166,7 @@ impl Lowerer<'_> {
                 literal
             }
             NAME_REF => {
-                let id = self.identifier(&first_token().unwrap());
+                let id = self.identifier_ref(&first_token().unwrap());
                 self.unless_lost(id)
             }
             SELF_EXPR => {
@@ -2341,7 +2370,7 @@ impl Lowerer<'_> {
                     // A Lua-style key is a name, not a reference: never lost.
                     let key = exprs.first().map(|e| match e.tokens().next() {
                         Some(t) if lua_style && e.kind() == NAME_REF && !e.is_broken() => {
-                            self.identifier(&t)
+                            self.identifier_ref(&t)
                         }
                         _ => self.expression(e),
                     });
@@ -2554,6 +2583,15 @@ impl Lowerer<'_> {
                 });
                 self.set_ext(get_node, start, end);
                 self.p.tree[get_node].span = span;
+                for t in &toks {
+                    if t.kind() == IDENTIFIER && crate::confusable::spoof_check(t.text()) {
+                        self.p.push_warning(
+                            get_node,
+                            "CONFUSABLE_IDENTIFIER",
+                            vec![t.text().to_string()],
+                        );
+                    }
+                }
                 get_node
             }
             PRELOAD => {

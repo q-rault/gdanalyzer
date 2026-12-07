@@ -39,21 +39,19 @@ project-level uses need script classes and inheritance first.
    gdsyntax's tree).
 2. Done: the lowering walks a flattened tree once (7 ms instead of 29 ms
    over Godot's tests).
-3. Carry on with the analyzer: 484 of Godot's 496 analyzer tests match
-   exactly. Left: confusable identifiers (they need Unicode's confusables
-   data), cyclic references, constant evaluation (constant arrays and
-   dictionaries, utility functions on constants), getter and setter types,
-   local constants as types, and a few warnings
-   (`CONFUSABLE_CAPTURE_REASSIGNMENT`,
-   `CONFUSABLE_TEMPORARY_MODIFICATION`).
+3. Done: 495 of Godot's 496 analyzer tests match exactly. The one left
+   (`analyzer/errors/cyclic_reference.gd`, line 31) is a cycle through a
+   member of another script ("Could not resolve external class member"):
+   it needs the cross-script resolution state, and a wrong guess there
+   would be a false error.
 4. Done: gdsyntax's `Error` nodes are lowered to *unknown* types, so code
    being typed is analyzed, and a scope error placed before a syntax error
    is reported first, as Godot does.
 
 ## What is ported
 
-- Parsing (gdsyntax plus the lowering): all of it; 4 of Godot's parser
-  error tests still differ.
+- Parsing (gdsyntax plus the lowering): all of it, identifiers that look
+  like a keyword included (Unicode's confusables, from `unicode-security`).
 - Projects (`project::Project`): a folder or sources in memory; the
   `class_name`s are types, and the scripts a script extends or preloads
   are analyzed on demand, once, and cached, safe in dependency cycles.
@@ -80,8 +78,11 @@ project-level uses need script classes and inheritance first.
   integer division, missing tool, unsafe property, method, call argument
   and cast access, return value discarded, static called on instance,
   missing await, unsafe void return and enum (`INT_AS_ENUM_*`,
-  `ENUM_VARIABLE_WITHOUT_DEFAULT`) warnings.
+  `ENUM_VARIABLE_WITHOUT_DEFAULT`), confusable identifiers, temporary
+  modifications and capture reassignments warnings; constant arrays and
+  utility functions on constants; getter and setter types; local
+  constants as types; abstract native classes; cyclic references within
+  a script.
 
-Not ported yet: constant arrays and dictionaries, getters and setters'
-types, cyclic references, confusable identifiers, autoloads as types,
-non-GDScript resources.
+Not ported yet: cycles through members of other scripts, autoloads as
+types, non-GDScript resources.

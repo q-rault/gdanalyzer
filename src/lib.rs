@@ -46,6 +46,7 @@ pub struct ReadmeDoctests;
 pub mod analyzer;
 pub mod ast;
 pub mod conformance;
+mod confusable;
 pub mod engine;
 pub mod lower;
 pub mod project;
