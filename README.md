@@ -43,7 +43,7 @@ the lowering matches Godot.
 
 ```toml
 [dependencies]
-gdanalyzer = "0.1"
+gdanalyzer = "0.3"
 ```
 
 `check_like_godot_tests(source, path)` returns what Godot's test runner
@@ -66,9 +66,27 @@ for w in &script.warnings {
 ```
 
 Every node of `script.tree` then has its type (`datatype`) and, for
-constant expressions, its value (`reduced_value`). Scripts that other
-scripts name by `class_name` are known by name only for now
-(`analyzer::set_global_classes`).
+constant expressions, its value (`reduced_value`). Analyzed alone, a
+script knows other scripts' `class_name`s by name only
+(`analyzer::set_global_classes`); `project::Project` analyzes a whole
+project, with its script classes, autoloads and resources.
+
+### Inferred types
+
+`inferred::declarations` lists the declarations written without a type
+and the type inferred for each, and `inferred::add_type` writes one, on
+request: it refuses a type that can't be written, or that would make the
+script fail. The `gdanalyzer` command does both:
+
+```console
+$ gdanalyzer types player.gd
+player.gd:2:5: var speed: float
+player.gd:3:5: var count: int (:=)
+$ gdanalyzer add-type player.gd:2 --write
+player.gd:2: var speed: float = 4.0
+$ gdanalyzer add-type player.gd:4
+gdanalyzer: player.gd:4: with the type, line 7 would fail: Cannot assign a value of type "int" as "String".
+```
 
 ## How it is tested
 
@@ -106,6 +124,12 @@ just conformance            # the table above
 just conformance -v errors  # with the differences, for tests whose path contains "errors"
 just check                  # fmt, clippy and the tests, as CI runs them
 ```
+
+On real projects, `just differential ../my-game` compares gdanalyzer with
+Godot through gdcompile (`gdcompile` and `gdcompile --fast`, built from
+`../gdcompile` against this checkout): any error gdanalyzer reports on a
+line where Godot reports none is a false error, and the script exits
+with 1.
 
 ## License
 

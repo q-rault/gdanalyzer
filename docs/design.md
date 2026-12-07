@@ -210,8 +210,10 @@ before and after a change (`just lowering-dump`).
   project, the scripts a script extends or preloads are analyzed on demand
   and cached; in a dependency cycle, what comes from the script still
   being analyzed has an unknown type, where Godot resolves it in stages.
-  Autoloads are names only, and non-GDScript resources (scenes, textures)
-  are not typed. `gdsyntax::project` has no API for the class map alone,
+  Script autoloads are typed; scene autoloads are not (Godot types them
+  from the autoload's instance, which exists only in the editor).
+  Preloaded resources are typed from their files (`.tscn`, `.tres`
+  header, `.import`), but their values are not read. `gdsyntax::project` has no API for the class map alone,
   so `Project::open` reads each script's `class_name` with
   `gdsyntax::project::parse_script`.
 - Enums of scripts and of the engine are types; a script's enum with a

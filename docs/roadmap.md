@@ -45,12 +45,13 @@ gdcompile starts a headless Godot to compile-check a project (seconds,
 and a Godot install). gdanalyzer answers the GDScript part in
 milliseconds, with no Godot.
 
-- First step: a `--fast` option. It analyzes the scripts gdcompile would
+- Done (gdcompile 0.3.0): a `--fast` option. It analyzes the scripts gdcompile would
   check (same targets, same skipped folders) with `project::Project`, and
   reports what Godot's loader would: the first syntax error of a script,
   or all its analyzer errors, as `gdscript` errors with the same messages
   and lines. No shaders, resources, warnings or `--strict`: it says so in
-  its summary line.
+  its summary line. Like Godot's check, it keeps the first error of a
+  line.
 - Next: a hybrid default. gdanalyzer runs first and its errors are
   reported at once; Godot runs only for what gdanalyzer doesn't cover
   (shaders, resources, warnings set by the project), or not at all when
@@ -64,43 +65,57 @@ milliseconds, with no Godot.
 Types are never added automatically. What gdanalyzer infers is shown,
 and a type is written only when the user asks for it.
 
-- Show: for each declaration without a type (`var`, `const`, parameter,
-  `for` variable, function without a return type), the type gdanalyzer
-  infers, as an inlay hint and on hover in a language server, and in a
-  CLI listing (`file:line: speed: float`).
-- Add on request: a code action on one declaration, or on a selection,
-  writes the inferred type (`var x = 1` → `var x: int = 1`, `:=` kept as
-  it is or turned into `: T =`, as the user picks). Only for types that
-  can be written (no unknown, no `Variant` guess), and only when the
-  analysis of the script has no error.
-- Uses the spans of the lowered tree, so the edit keeps the rest of the
-  line as it was.
+- Done: `inferred::declarations` lists each declaration without a type
+  (`var`, `const`, parameter with a default, `for` variable), with or
+  without `:=`, its inferred type and how to write it, if it can be
+  (`Player`, `Player.State`, `Array[Node]`; not an inner class, a script
+  without `class_name`, `Variant`). `gdanalyzer types` prints it
+  (`a.gd:2:5: var speed: float`).
+- Done: `inferred::add_type`, and `gdanalyzer add-type FILE:LINE[:NAME]
+  [--write]`, write one declaration's type (`var x = 1` and `var x := 1`
+  → `var x: int = 1`, `for n in` → `for n: Node in`). Refused when the
+  script has errors, when the type can't be written, and when the script
+  with the type would have an error (a later `x = "a"`). Other scripts
+  are not checked again. On lol-clone, all 1,034 types it accepted, added
+  together, gave Godot no new error.
+- Next: a language server's inlay hints, hover and code action on top of
+  it; a selection at once; functions' inferred return types.
 
 ### 3. Autoloads and non-GDScript resources
 
 The two gaps that matter most on real projects.
 
-- Autoloads as types: an autoload that is a script is an instance of that
-  script's class (`Global.score` typed); a scene autoload is typed as its
-  root node's script, read from the `.tscn`.
-- Resources: `preload("x.tscn")` is a `PackedScene`, `preload("x.png")` a
-  `Texture2D`, and so on, from the file's extension and, for `.tres` and
-  `.tscn`, its header (`[gd_resource type="..."]`).
-- Each is checked against Godot on small projects before it is relied on.
+- Done: an autoload enabled as a global (`*`) that is a script is an
+  instance of that script's class (`Global.score` typed), its class as a
+  type and in `extends` ("Singleton X is not a GDScript." for a scene).
+  An autoload not enabled as a global is no name, as in Godot.
+- Left: a scene autoload. Godot types it by its root's script only once
+  the autoload exists, in the editor; on the command line it is a `Node`.
+  It stays unknown.
+- Done: a preload of a scene or `.scn` is a `PackedScene`, a shader a
+  `Shader`, a `.tres` its header's class or its script's, an imported
+  file its `.import` file's type (`CompressedTexture2D`).
+- Left: the values of a `.tres` (Godot folds `preload("x.tres").power`
+  to its value), binary `.res` files.
+- Each was checked against Godot on small projects.
 
 ### 4. Differential testing on real projects
 
 Godot's tests all pass, so they can't find more bugs. The risk of a false
 error is now in code they don't exercise.
 
-- A corpus of open-source Godot 4 projects (pinned commits), checked with
-  `godot --check-only` and with gdanalyzer: any error gdanalyzer reports
-  that Godot doesn't is a bug, and a script that reproduces it becomes a
-  test.
-- Run on demand and in a scheduled CI job, not on every push (it needs
-  Godot and the corpus).
-- What Godot reports and gdanalyzer doesn't is the list of what is left
-  to port, by frequency.
+- Done: `scripts/differential.py` (`just differential`) checks projects
+  with gdcompile and `gdcompile --fast`, built against this checkout,
+  addons and nested projects included. An error gdanalyzer reports on a
+  line where Godot reports none is a false error; the errors only Godot
+  reports are counted by kind, most frequent first. Godot's results are
+  cached.
+- Corpus: `scripts/corpus.json` pins `godotengine/godot-demo-projects`;
+  it is cloned only with `--fetch` (about 570 MB). On lol-clone and its
+  nested projects: 197 of Godot's 254 errors, no false error. Left to
+  port, by frequency: Godot's errors on operands typed `Nil` after an
+  undeclared name, and `extends` of a missing path.
+- Left: a scheduled CI job (it needs Godot and the corpus).
 
 ## What is ported
 
@@ -138,4 +153,4 @@ error is now in code they don't exercise.
   constants as types; abstract native classes; cyclic references, within
   a script and through a member of another script.
 
-Not ported yet: autoloads as types, non-GDScript resources.
+Not ported yet: scene autoloads as types, the values of resources.
