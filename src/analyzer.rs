@@ -54,6 +54,15 @@ const GDSCRIPT_FUNCTIONS: &[(&str, &str)] = &[
     ("is_instance_of", "bool"),
 ];
 
+/// The packed array types (`is_typed_container_type`).
+fn is_packed_array(t: VariantType) -> bool {
+    is_type_shared(t)
+        && !matches!(
+            t,
+            VariantType::Object | VariantType::Dictionary | VariantType::Array
+        )
+}
+
 /// `Variant::is_type_shared`: values passed by reference.
 fn is_type_shared(t: VariantType) -> bool {
     use VariantType::*;
@@ -184,6 +193,9 @@ pub struct Analyzer<'a> {
     /// Constant expressions whose value the port doesn't hold, only the
     /// type (`Color.RED`): constant for checks, never folded.
     opaque_constants: HashSet<NodeId>,
+    /// The type Godot gives a function without a return type once its body
+    /// is resolved (`decide_suite_type`), for this script's functions.
+    inferred_returns: HashMap<NodeId, DataType>,
     /// The enum whose values are being resolved (`current_enum`).
     current_enum: Option<NodeId>,
     /// The index of the value `resolve_enum` is resolving.
@@ -456,6 +468,7 @@ impl<'a> Analyzer<'a> {
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
             opaque_constants: HashSet::new(),
+            inferred_returns: HashMap::new(),
             current_enum: None,
             current_enum_index: 0,
             enum_refs: HashSet::new(),
@@ -3591,6 +3604,12 @@ impl<'a> Analyzer<'a> {
             std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
         self.resolve_suite(body);
         let t = self.dt(f);
+        if !t.unknown && !t.is_hard_type() && self.p.tree.function(f).source_lambda.is_none() {
+            // The type of the body, for calls to this function from here on.
+            if let Some(body_type) = self.inferred_suite_type(body) {
+                self.inferred_returns.insert(f, body_type);
+            }
+        }
         let fd = self.p.tree.function(f);
         let is_init = fd.source_lambda.is_none()
             && fd
@@ -4161,7 +4180,10 @@ impl<'a> Analyzer<'a> {
                 base,
                 index,
                 is_attribute,
-            } => self.reduce_subscript(expr, base, index, is_attribute, can_be_builtin),
+            } => {
+                self.reduce_subscript(expr, base, index, is_attribute, can_be_builtin);
+                self.warn_confusable_temporary_modification(expr, expr, false);
+            }
             Kind::Lambda { function, .. } => {
                 self.resolve_function_signature(function);
                 self.resolve_function_body(function);
@@ -4852,6 +4874,146 @@ impl<'a> Analyzer<'a> {
         assignee: Option<NodeId>,
         value: Option<NodeId>,
     ) {
+        self.reduce_assignment_inner(expr, operation, assignee, value);
+        if let Some(a) = assignee {
+            self.warn_confusable_capture_reassignment(expr, a);
+            self.warn_confusable_temporary_modification(expr, a, true);
+        }
+    }
+
+    /// `CONFUSABLE_CAPTURE_REASSIGNMENT`: a lambda assigns to a local it
+    /// captured, which is its own copy.
+    fn warn_confusable_capture_reassignment(&mut self, expr: NodeId, assignee: NodeId) {
+        let Some(f) = self.current_function else {
+            return;
+        };
+        if self.p.tree.function(f).source_lambda.is_none() || self.p.has_syntax_errors {
+            return;
+        }
+        let mut base = assignee;
+        let mut is_subscript = false;
+        while let Kind::Subscript { base: Some(b), .. } = self.node(base).kind {
+            is_subscript = true;
+            base = b;
+        }
+        let Kind::Identifier {
+            name,
+            source,
+            source_function,
+            ..
+        } = &self.node(base).kind
+        else {
+            return;
+        };
+        let captured = matches!(
+            source,
+            IdentifierSource::FunctionParameter
+                | IdentifierSource::LocalVariable
+                | IdentifierSource::LocalIterator
+                | IdentifierSource::LocalBind
+        ) && *source_function != Some(f);
+        if !captured {
+            return;
+        }
+        let name = name.clone();
+        let need_warn = if is_subscript {
+            let t = self.dt(base);
+            !t.unknown
+                && t.is_hard_type()
+                && match t.kind {
+                    TypeKind::Builtin => !is_type_shared(t.builtin_type),
+                    TypeKind::Enum => true,
+                    _ => false,
+                }
+        } else {
+            true
+        };
+        if need_warn {
+            self.warn(expr, "CONFUSABLE_CAPTURE_REASSIGNMENT", vec![name]);
+        }
+    }
+
+    /// `warn_confusable_temporary_modification`: a packed array held by a
+    /// native property is a copy, so changing it in place changes nothing.
+    /// `expr` is the assignment (`current` its assignee) or the subscript.
+    fn warn_confusable_temporary_modification(
+        &mut self,
+        expr: NodeId,
+        mut current: NodeId,
+        is_assignment: bool,
+    ) {
+        if self.p.has_syntax_errors {
+            return;
+        }
+        while let Kind::Subscript {
+            base: Some(base),
+            index,
+            is_attribute,
+        } = self.node(current).kind
+        {
+            let bt = self.dt(base);
+            if !bt.unknown
+                && bt.kind == TypeKind::Builtin
+                && !bt.is_meta_type
+                && is_packed_array(bt.builtin_type)
+            {
+                let target = match self.node(base).kind {
+                    Kind::Identifier { .. } => {
+                        Some((base, self.current_class_instance_type(), false))
+                    }
+                    Kind::Subscript {
+                        base: Some(b),
+                        index: Some(attr),
+                        is_attribute: true,
+                    } => Some((attr, self.dt(b), true)),
+                    _ => None,
+                };
+                if let Some((base_id, scope, explicit)) = target {
+                    let name = self.name(base_id);
+                    let native = scope.native_type.clone();
+                    let is_native_property = !scope.unknown
+                        && self.e.class_exists(&native)
+                        && matches!(
+                            self.lookup_in_class(&scope, &name, explicit),
+                            Lookup::Found(hit) if hit.kind == HitKind::NativeProperty
+                        );
+                    if is_native_property {
+                        if is_assignment {
+                            self.warn(
+                                expr,
+                                "CONFUSABLE_TEMPORARY_MODIFICATION",
+                                vec![native, name],
+                            );
+                        } else if is_attribute && let Some(m) = index {
+                            let member = self.name(m);
+                            let non_const = self
+                                .e
+                                .builtins
+                                .get(bt.builtin_type.name())
+                                .and_then(|b| b.methods.get(&member))
+                                .is_some_and(|m| !m.flag);
+                            if non_const {
+                                self.warn(
+                                    current,
+                                    "CONFUSABLE_TEMPORARY_MODIFICATION",
+                                    vec![native, name, member],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            current = base;
+        }
+    }
+
+    fn reduce_assignment_inner(
+        &mut self,
+        expr: NodeId,
+        operation: AssignOp,
+        assignee: Option<NodeId>,
+        value: Option<NodeId>,
+    ) {
         if let Some(v) = value {
             self.reduce_expression(v, false);
         }
@@ -5304,6 +5466,10 @@ impl<'a> Analyzer<'a> {
                     }
                     let mut ret = if is_constructor {
                         base.clone()
+                    } else if c.script.is_none()
+                        && let Some(t) = self.inferred_returns.get(&m.node)
+                    {
+                        t.clone()
                     } else {
                         tree[m.node].datatype.clone()
                     };
@@ -5770,6 +5936,7 @@ impl<'a> Analyzer<'a> {
                 None => {
                     self.reduce_expression(b, false);
                     is_self = matches!(self.node(b).kind, Kind::SelfNode { .. });
+                    self.warn_confusable_temporary_modification(c, c, false);
                     self.dt(b)
                 }
             }
