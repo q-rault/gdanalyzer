@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Differential testing: gdanalyzer against Godot, on real projects.
+
+Each project is checked twice by gdcompile: by Godot (`gdcompile`) and by
+gdanalyzer (`gdcompile --fast`). gdcompile is built from ../gdcompile against
+this checkout of gdanalyzer, so local changes are tested.
+
+- An error gdanalyzer reports on a line where Godot reports none is a false
+  error: a bug. The script exits with 1 when there is one.
+- On a line where both report an error, a different message is listed: the
+  same mistake, explained otherwise (gdcompile keeps the first error of a
+  line, and Godot may find another one first).
+- Errors only Godot reports are what is left to port; they are counted by
+  message, most frequent first.
+
+Godot's results are cached (they don't change with gdanalyzer), keyed by the
+project's scripts and settings and by the Godot version.
+
+    scripts/differential.py ../lol-clone ../newgame      # local projects
+    scripts/differential.py --corpus                     # scripts/corpus.json
+    scripts/differential.py --corpus --fetch             # clone what is missing
+
+The corpus is cloned into --cache (default ../gdanalyzer-corpus) only with
+--fetch.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+
+
+def build_gdcompile(gdcompile_dir: Path) -> Path:
+    target = ROOT / "target" / "differential"
+    patch = f'patch.crates-io.gdanalyzer.path="{ROOT}"'
+    subprocess.run(
+        ["cargo", "build", "--quiet", "--release", "--config", patch,
+         "--target-dir", str(target)],
+        cwd=gdcompile_dir, check=True,
+    )
+    return target / "release" / "gdcompile"
+
+
+def godot_version(godot: str) -> str:
+    out = subprocess.run([godot, "--version"], capture_output=True, text=True).stdout
+    return out.strip().splitlines()[-1] if out.strip() else "unknown"
+
+
+def project_key(project: Path, version: str) -> str:
+    digest = hashlib.sha256(version.encode())
+    for path in sorted(project.rglob("*")):
+        if ".godot" in path.parts or not path.is_file():
+            continue
+        if path.suffix in (".gd", ".godot", ".tscn", ".tres", ".import", ".gdignore"):
+            digest.update(str(path.relative_to(project)).encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()[:20]
+
+
+def run(gdcompile: Path, project: Path, fast: bool, godot: str):
+    args = [str(gdcompile), "--project-root", str(project), "--format", "json",
+            "--no-warnings"]
+    # Addons too: third-party code is more code to compare.
+    args += ["."] + (["addons"] if (project / "addons").is_dir() else [])
+    if fast:
+        args.append("--fast")
+    else:
+        args += ["--godot-exe", godot]
+    out = subprocess.run(args, capture_output=True, text=True)
+    try:
+        report = json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None, out.stderr.strip() or out.stdout.strip()
+    if "tool_error" in report:
+        return None, report["tool_error"]
+    errors = {
+        (d["file"], d["line"], d["message"])
+        for d in report["diagnostics"]
+        if d["rule"] == "gdscript" and d.get("code") == "gdscript-error"
+    }
+    return errors, report["files_checked"]
+
+
+def shape(message: str) -> str:
+    """A message with its names and types left out, to count kinds of errors."""
+    return re.sub(r'"[^"]*"', '"…"', message)
+
+
+def projects_of(folder: Path):
+    found = []
+    for path in sorted(folder.rglob("project.godot")):
+        if not any(part.startswith(".") for part in path.relative_to(folder).parts):
+            found.append(path.parent)
+    return found
+
+
+def corpus_projects(cache: Path, fetch: bool):
+    corpus = json.loads((HERE / "corpus.json").read_text())
+    projects = []
+    for repo in corpus["repositories"]:
+        dest = cache / repo["name"]
+        if not dest.exists():
+            if not fetch:
+                print(f"skipped {repo['name']}: not in {cache} (pass --fetch to clone it)")
+                continue
+            cache.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "--quiet", repo["url"], str(dest)], check=True)
+        subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", repo["commit"]], check=True)
+        projects += projects_of(dest)
+    return projects
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("projects", nargs="*", type=Path, help="local Godot projects")
+    parser.add_argument("--corpus", action="store_true", help="also check scripts/corpus.json")
+    parser.add_argument("--fetch", action="store_true", help="clone corpus repositories that are missing")
+    parser.add_argument("--cache", type=Path, default=ROOT.parent / "gdanalyzer-corpus")
+    parser.add_argument("--gdcompile-dir", type=Path, default=ROOT.parent / "gdcompile")
+    parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
+    parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
+    args = parser.parse_args()
+
+    # Nested projects included: each folder with a project.godot.
+    projects = [q for p in args.projects for q in projects_of(p.resolve())]
+    if args.corpus:
+        projects += corpus_projects(args.cache, args.fetch)
+    if not projects:
+        parser.error("no project: name local projects, or pass --corpus")
+
+    gdcompile = build_gdcompile(args.gdcompile_dir)
+    version = godot_version(args.godot)
+    results = args.cache / "godot-results"
+    results.mkdir(parents=True, exist_ok=True)
+
+    false_errors, other_message, missed = [], [], Counter()
+    totals = Counter()
+    for project in projects:
+        cached = results / f"{project_key(project, version)}.json"
+        if cached.exists():
+            godot = {tuple(e) for e in json.loads(cached.read_text())}
+        else:
+            godot, info = run(gdcompile, project, False, args.godot)
+            if godot is None:
+                print(f"{project}: Godot failed: {info.splitlines()[-1] if info else '?'}")
+                continue
+            cached.write_text(json.dumps(sorted(godot)))
+        fast, info = run(gdcompile, project, True, args.godot)
+        if fast is None:
+            print(f"{project}: gdcompile --fast failed: {info}")
+            continue
+        totals["projects"] += 1
+        totals["scripts"] += info
+        totals["godot"] += len(godot)
+        totals["both"] += len(godot & fast)
+        godot_lines = {(file, line) for file, line, _ in godot}
+        for error in sorted(fast - godot):
+            if error[:2] in godot_lines:
+                other_message.append((project, error))
+            else:
+                false_errors.append((project, error))
+        for error in godot - fast:
+            missed[shape(error[2])] += 1
+
+    print(f"{totals['projects']} projects, {totals['scripts']} scripts: "
+          f"Godot reports {totals['godot']} errors, gdanalyzer {totals['both']} of them, "
+          f"and {len(false_errors)} false error(s); "
+          f"{len(other_message)} other message(s) on a line Godot reports.")
+    for project, (file, line, message) in false_errors:
+        print(f"FALSE ERROR {project}/{file}:{line}: {message}")
+    for project, (file, line, message) in other_message:
+        print(f"other message {project}/{file}:{line}: {message}")
+    if missed:
+        print(f"\nMissed, by kind ({sum(missed.values())}):")
+        for message, n in missed.most_common(args.top):
+            print(f"{n:6}  {message}")
+    return 1 if false_errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

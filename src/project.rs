@@ -45,6 +45,9 @@ pub struct Project {
     classes: HashMap<String, String>,
     /// Autoload name → `res://` path.
     autoloads: HashMap<String, String>,
+    /// The autoloads enabled as globals (`*` in `project.godot`): only they
+    /// are typed.
+    singletons: HashSet<String>,
     cache: RefCell<HashMap<String, Slot>>,
 }
 
@@ -62,6 +65,7 @@ impl Project {
         let mut project = Project {
             root: Some(root.to_path_buf()),
             autoloads: gdsyntax::project::read_autoloads(root),
+            singletons: read_singletons(root),
             ..Project::default()
         };
         let mut scripts = Vec::new();
@@ -105,9 +109,21 @@ impl Project {
         self.cache.borrow_mut().clear();
     }
 
-    /// Adds an autoload: a global name for the scene or script at `path`.
+    /// Adds an autoload enabled as a global: a global name for the scene or
+    /// script at `path`.
     pub fn add_autoload(&mut self, name: &str, path: &str) {
         self.autoloads.insert(name.to_string(), path.to_string());
+        self.singletons.insert(name.to_string());
+        self.cache.borrow_mut().clear();
+    }
+
+    /// The path of an autoload enabled as a global (`is_singleton`): what
+    /// Godot types it from.
+    pub(crate) fn singleton_path(&self, name: &str) -> Option<&str> {
+        self.singletons
+            .contains(name)
+            .then(|| self.autoloads.get(name).map(String::as_str))
+            .flatten()
     }
 
     fn register_class(&mut self, path: &str, source: &str) {
@@ -132,8 +148,10 @@ impl Project {
         self.classes.keys().cloned().collect()
     }
 
+    /// Whether `name` is a global autoload: one enabled as a global (`*`
+    /// in `project.godot`). Another autoload is no name in scripts.
     pub fn is_autoload(&self, name: &str) -> bool {
-        self.autoloads.contains_key(name)
+        self.singletons.contains(name) && self.autoloads.contains_key(name)
     }
 
     /// The source of a script, from memory or from disk.
@@ -177,6 +195,25 @@ impl Project {
             .borrow_mut()
             .insert(path.to_string(), Slot::Done(Some(script.clone())));
         Some(script)
+    }
+
+    /// The class of the resource a `preload` of `path` loads, read from the
+    /// file (`.tscn`, `.tres` header) or its `.import` file; `None` when it
+    /// can't be told, or for a project in memory.
+    pub(crate) fn resource_type(&self, path: &str) -> Option<ResourceType> {
+        let file = self.root.as_ref()?.join(path.strip_prefix("res://")?);
+        let extension = file.extension()?.to_str()?;
+        match extension {
+            "tscn" | "scn" => Some(ResourceType::Native("PackedScene".into())),
+            "gdshader" => Some(ResourceType::Native("Shader".into())),
+            "gdshaderinc" => Some(ResourceType::Native("ShaderInclude".into())),
+            "tres" => text_resource_type(&std::fs::read_to_string(file).ok()?),
+            _ => {
+                let mut import = file.into_os_string();
+                import.push(".import");
+                imported_type(&std::fs::read_to_string(import).ok()?)
+            }
+        }
     }
 
     /// Whether the project is a folder on disk: only then can a file be
@@ -228,6 +265,90 @@ impl Project {
 }
 
 /// `String::simplify_path` and `path_join` for a path relative to a script.
+/// What a resource file holds: a native class, or an instance of a script.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ResourceType {
+    Native(String),
+    /// The `res://` path of the resource's script.
+    Script(String),
+}
+
+/// A quoted attribute of a header line: `type="Resource"`.
+fn attribute<'t>(line: &'t str, name: &str) -> Option<&'t str> {
+    let start = line.find(&format!(" {name}=\""))? + name.len() + 3;
+    line[start..].split('"').next()
+}
+
+/// The class of a `.tres`: its script's, when the resource has one (the
+/// `script` property of its `[resource]` section), else its header's type.
+fn text_resource_type(text: &str) -> Option<ResourceType> {
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    if !header.starts_with("[gd_resource ") {
+        return None;
+    }
+    let native = attribute(header, "type")?;
+    let mut scripts = HashMap::new();
+    let mut in_resource = false;
+    for line in lines.map(str::trim) {
+        if line.starts_with("[ext_resource ") {
+            if let (Some(id), Some(path)) = (attribute(line, "id"), attribute(line, "path")) {
+                scripts.insert(id.to_string(), path.to_string());
+            }
+        } else if line.starts_with('[') {
+            in_resource = line == "[resource]";
+        } else if in_resource && let Some(value) = line.strip_prefix("script = ") {
+            // `ExtResource("1")`; any other script (built-in) is not typed.
+            let id = value.strip_prefix("ExtResource(\"")?.strip_suffix("\")")?;
+            let path = scripts.get(id)?;
+            return path
+                .ends_with(".gd")
+                .then(|| ResourceType::Script(path.clone()));
+        }
+    }
+    (!header.contains(" script_class=")).then(|| ResourceType::Native(native.to_string()))
+}
+
+/// The class an imported file loads as: the `type` of its `.import` file's
+/// `[remap]` section.
+fn imported_type(text: &str) -> Option<ResourceType> {
+    let mut in_remap = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_remap = line == "[remap]";
+        } else if in_remap {
+            if line == "valid=false" {
+                return None;
+            }
+            if let Some(t) = line.strip_prefix("type=\"") {
+                return Some(ResourceType::Native(t.trim_end_matches('"').to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// The autoloads of `project.godot` enabled as globals: their path starts
+/// with `*`.
+fn read_singletons(root: &Path) -> HashSet<String> {
+    let Ok(text) = std::fs::read_to_string(root.join("project.godot")) else {
+        return HashSet::new();
+    };
+    let mut in_section = false;
+    let mut names = HashSet::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_section = line == "[autoload]";
+        } else if in_section
+            && let Some((name, value)) = line.split_once('=')
+            && value.trim().trim_start_matches('"').starts_with('*')
+        {
+            names.insert(name.trim().to_string());
+        }
+    }
+    names
+}
+
 pub fn resolve_path(from_script: &str, path: &str) -> String {
     let joined = if path.starts_with("res://") || path.starts_with("uid://") {
         path.to_string()

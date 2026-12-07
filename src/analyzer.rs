@@ -580,6 +580,14 @@ impl<'a> Analyzer<'a> {
         self.project.is_some_and(|p| p.is_autoload(name))
     }
 
+    /// The script an autoload enabled as a global is, when it is a script.
+    /// A scene autoload is typed by its root's script only once the
+    /// autoload exists, in the editor, so it stays unknown here.
+    fn singleton_script(&self, name: &str) -> Option<String> {
+        let path = self.project?.singleton_path(name)?;
+        path.ends_with(".gd").then(|| path.to_string())
+    }
+
     /// The meta type of the head class of the script at `path`
     /// (`get_depended_parser_for` then `head->get_datatype()`): this script's
     /// own head, or another analyzed script's. Unknown when the script can't
@@ -794,7 +802,15 @@ impl<'a> Analyzer<'a> {
                     self.warn_missing_tool(class, &path);
                 }
             } else if self.is_autoload(&name) {
-                base = DataType::unknown();
+                let singleton = self.project.and_then(|p| p.singleton_path(&name));
+                base = match singleton.map(str::to_string) {
+                    Some(path) if path.ends_with(".gd") => self.script_head_type(&path),
+                    Some(_) => {
+                        self.push_error(format!("Singleton {name} is not a GDScript."), id);
+                        DataType::unknown()
+                    }
+                    None => DataType::unknown(),
+                };
             } else if self.e.class_exists(&name) {
                 if self.e.singletons.contains(&name) {
                     self.push_error(
@@ -2574,8 +2590,10 @@ impl<'a> Analyzer<'a> {
         } else if self.is_global_class(&name) {
             self.global_class_meta_type(&name)
         } else if self.is_autoload(&name) {
-            // Autoloads: not ported.
-            return DataType::unknown();
+            match self.singleton_script(&name) {
+                Some(path) => self.script_head_type(&path),
+                None => return DataType::unknown(),
+            }
         } else if self.native_enum_in_current_class(&name) {
             let native = self.dt(self.current_class.unwrap()).native_type;
             self.native_enum_type(&name, &native, true)
@@ -4496,6 +4514,26 @@ impl<'a> Analyzer<'a> {
         if resolved.ends_with(".gd") && (self.project.is_some() || resolved == self.p.script_path) {
             let t = self.script_head_type(&resolved);
             self.set_dt(expr, t);
+        } else if let Some(resource) = self.project.and_then(|p| p.resource_type(&resolved)) {
+            // `type_from_variant` on the loaded resource.
+            let t = match resource {
+                crate::project::ResourceType::Native(class) if self.e.class_exists(&class) => {
+                    let mut t = DataType::native(&class, TypeSource::AnnotatedExplicit);
+                    t.is_constant = true;
+                    t
+                }
+                crate::project::ResourceType::Script(path) => {
+                    let head = self.script_head_type(&path);
+                    if head.unknown {
+                        return;
+                    }
+                    let mut t = Self::type_from_metatype(&head);
+                    t.is_constant = true;
+                    t
+                }
+                _ => return,
+            };
+            self.set_dt(expr, t);
         }
     }
 
@@ -4651,7 +4689,21 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if self.is_autoload(&name) {
-            self.set_dt(id, DataType::unknown());
+            // At least a Node in Godot; typed here only when it is a script.
+            let t = match self.singleton_script(&name) {
+                Some(path) => {
+                    let head = self.script_head_type(&path);
+                    if head.unknown {
+                        head
+                    } else {
+                        let mut t = Self::type_from_metatype(&head);
+                        t.is_constant = true;
+                        t
+                    }
+                }
+                None => DataType::unknown(),
+            };
+            self.set_dt(id, t);
             return;
         }
         if let Some((enum_name, value)) = self.e.global_enum_values.get(&name).cloned() {

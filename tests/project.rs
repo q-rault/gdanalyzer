@@ -487,3 +487,100 @@ fn a_missing_preload_is_reported_in_a_project_on_disk() {
     )]);
     assert!(!check(&p, "res://a.gd").contains("ERROR"));
 }
+
+#[test]
+fn script_autoloads_are_typed() {
+    // Checked against Godot 4.7.2.
+    let global = "extends Node\nvar score: int = 0\n\nfunc add(n: int) -> int:\n\treturn n\n";
+    let mut p = project(&[
+        ("res://global.gd", global),
+        (
+            "res://ok.gd",
+            "extends Node\n\nfunc f() -> void:\n\tvar s: int = Global.score\n\tvar g: Global = Global\n\tprint(s, g, Scene.anything, Global.add(1))\n",
+        ),
+        (
+            "res://bad.gd",
+            "extends Node\n\nfunc f() -> void:\n\tprint(Global.add(\"x\"))\n",
+        ),
+        (
+            "res://ext.gd",
+            "extends Global\n\nfunc f() -> void:\n\tscore = 2\n",
+        ),
+        ("res://ext_scene.gd", "extends Scene\n"),
+    ]);
+    p.add_autoload("Global", "res://global.gd");
+    p.add_autoload("Scene", "res://scene.tscn");
+    assert!(
+        !check(&p, "res://ok.gd").contains("ERROR"),
+        "{}",
+        check(&p, "res://ok.gd")
+    );
+    assert!(
+        check(&p, "res://bad.gd").contains("Cannot pass a value of type \"String\" as \"int\".")
+    );
+    assert!(
+        !check(&p, "res://ext.gd").contains("ERROR"),
+        "{}",
+        check(&p, "res://ext.gd")
+    );
+    assert!(check(&p, "res://ext_scene.gd").contains("Singleton Scene is not a GDScript."));
+}
+
+#[test]
+fn preloaded_resources_are_typed_from_their_files() {
+    // Checked against Godot 4.7.2.
+    let root = std::env::temp_dir().join(format!("gdanalyzer-resources-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let files = [
+        (
+            "project.godot",
+            "[application]\n\n[autoload]\nHidden=\"res://item.gd\"\n",
+        ),
+        (
+            "scene.tscn",
+            "[gd_scene format=3]\n\n[node name=\"Root\" type=\"Node\"]\n",
+        ),
+        (
+            "curve.tres",
+            "[gd_resource type=\"Curve\" format=3]\n\n[resource]\n",
+        ),
+        (
+            "item.gd",
+            "class_name Item\nextends Resource\n@export var power: int = 1\n",
+        ),
+        (
+            "sword.tres",
+            "[gd_resource type=\"Resource\" script_class=\"Item\" load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://item.gd\" id=\"1\"]\n\n[resource]\nscript = ExtResource(\"1\")\npower = 3\n",
+        ),
+        ("icon.png", ""),
+        (
+            "icon.png.import",
+            "[remap]\n\nimporter=\"texture\"\ntype=\"CompressedTexture2D\"\n",
+        ),
+        (
+            "ok.gd",
+            "extends Node\nconst SCENE = preload(\"res://scene.tscn\")\n\nfunc f() -> void:\n\tvar n: Node = SCENE.instantiate()\n\tvar c: Curve = preload(\"res://curve.tres\")\n\tvar i: Item = preload(\"res://sword.tres\")\n\tvar t: Texture2D = preload(\"res://icon.png\")\n\tprint(n, c, i, t)\n",
+        ),
+        (
+            "bad.gd",
+            "extends Node\n\nfunc f() -> void:\n\tvar s: PackedScene = preload(\"res://icon.png\")\n\tvar c: Curve2D = preload(\"res://curve.tres\")\n\tvar p: String = preload(\"res://sword.tres\").power\n\tprint(s, c, p, Hidden)\n",
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(root.join(name), text).unwrap();
+    }
+    let p = Project::open(&root);
+    let ok = check(&p, "res://ok.gd");
+    let bad = check(&p, "res://bad.gd");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!ok.contains("ERROR"), "{ok}");
+    for expected in [
+        "line 4: Cannot assign a value of type CompressedTexture2D to variable \"s\" with specified type PackedScene.",
+        "line 5: Cannot assign a value of type Curve to variable \"c\" with specified type Curve2D.",
+        "line 6: Cannot assign a value of type int to variable \"p\" with specified type String.",
+        // An autoload not enabled as a global is no name.
+        "line 7: Identifier \"Hidden\" not declared in the current scope.",
+    ] {
+        assert!(bad.contains(expected), "{expected}\n{bad}");
+    }
+}

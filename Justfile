@@ -18,3 +18,9 @@ conformance *args:
 # `just lowering-dump before.txt`, change, `just lowering-dump after.txt`.
 lowering-dump out *folders="../gdsyntax/tests/godot":
     cargo run --release --quiet --bin lowering -- dump {{out}} {{folders}}
+
+# gdanalyzer against Godot on real projects (scripts/differential.py): any
+# error only gdanalyzer reports is a false error. `just differential
+# ../my-game`, or `just differential --corpus` for scripts/corpus.json.
+differential *args:
+    python3 scripts/differential.py {{args}}

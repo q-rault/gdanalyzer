@@ -1,0 +1,10 @@
+{
+  "comment": "Open-source Godot 4 projects for scripts/differential.py, at pinned commits. Every folder of a repository holding a project.godot is a project.",
+  "repositories": [
+    {
+      "name": "godot-demo-projects",
+      "url": "https://github.com/godotengine/godot-demo-projects",
+      "commit": "281a99f02178db944bcddef39aa694e3bfbe354a"
+    }
+  ]
+}
