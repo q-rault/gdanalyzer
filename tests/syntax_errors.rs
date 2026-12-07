@@ -4,6 +4,8 @@
 use gdanalyzer::analyzer::Analyzer;
 use gdanalyzer::ast::Kind;
 use gdanalyzer::lower;
+use gdanalyzer::project::Project;
+use gdanalyzer::script::ParsedScript;
 use std::path::{Path, PathBuf};
 
 /// The parser's errors, then the analyzer's, as `line: message`.
@@ -12,6 +14,19 @@ fn check(source: &str) -> (Vec<String>, Vec<String>) {
     let mut p = lower::parse(source, "res://test.gd");
     let parser = p.errors.len();
     Analyzer::new(&mut p).analyze();
+    split(&p, parser)
+}
+
+/// [`check`] for the script at `path` in `project`, as conformance
+/// analyzes Godot's tests (preloads and script classes are followed).
+fn check_in(project: &Project, source: &str, path: &str) -> (Vec<String>, Vec<String>) {
+    let mut p = lower::parse(source, path);
+    let parser = p.errors.len();
+    Analyzer::with_project(&mut p, project).analyze();
+    split(&p, parser)
+}
+
+fn split(p: &ParsedScript, parser: usize) -> (Vec<String>, Vec<String>) {
     let lines: Vec<String> = p
         .errors
         .iter()
@@ -170,6 +185,7 @@ fn injected_syntax_errors_add_no_analyzer_error() {
         return;
     }
     files.sort();
+    let project = Project::open(&root);
     let mut seed: u64 = 12345;
     let mut random = move |n: usize| {
         seed = seed
@@ -186,6 +202,8 @@ fn injected_syntax_errors_add_no_analyzer_error() {
             continue;
         }
         let source = std::fs::read_to_string(f).unwrap();
+        let rel = f.strip_prefix(&root).unwrap().to_string_lossy();
+        let path = format!("res://{}", rel.replace('\\', "/"));
         let lines: Vec<&str> = source.split('\n').collect();
         for _ in 0..20 {
             let at = random(lines.len());
@@ -203,7 +221,8 @@ fn injected_syntax_errors_add_no_analyzer_error() {
             // Without a syntax error, the garbage is code the analyzer
             // rightly rejects (`x as` with no `x`).
             let syntax_error = gdsyntax::parse(edited.as_str()).has_errors();
-            match std::panic::catch_unwind(|| check(&edited)) {
+            let run = std::panic::AssertUnwindSafe(|| check_in(&project, &edited, &path));
+            match std::panic::catch_unwind(run) {
                 Err(_) => failures.push(format!("PANIC {where_}")),
                 Ok((_, analyzer)) if syntax_error && !analyzer.is_empty() => {
                     failures.push(format!("{where_}: {analyzer:?}"))
