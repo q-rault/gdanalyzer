@@ -122,6 +122,9 @@ pub struct ParsedScript {
     /// Whether gdsyntax found syntax errors: the tree is then recovered,
     /// and checks that recovery may have misled stay silent.
     pub(crate) has_syntax_errors: bool,
+    /// The line of the end-of-file token: where Godot reports an error
+    /// pushed without a node (its parser's last token).
+    pub(crate) eof_line: i32,
     pub head: Option<NodeId>,
     pub script_path: String,
 }
@@ -138,6 +141,7 @@ impl ParsedScript {
             has_icon: false,
             is_tool: false,
             has_syntax_errors: false,
+            eof_line: 1,
             head: None,
             script_path: script_path.to_string(),
         }

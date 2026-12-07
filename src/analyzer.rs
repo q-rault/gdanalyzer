@@ -2610,6 +2610,52 @@ impl<'a> Analyzer<'a> {
     }
 
     /// `update_const_expression_builtin_type`, for built-in and enum types.
+    /// A match pattern's expression must be constant, an identifier or an
+    /// attribute access. Reported only when the port is sure it isn't
+    /// constant.
+    fn check_pattern_expression(&mut self, expr: NodeId) {
+        if self.p.has_syntax_errors
+            || self.node(expr).is_constant
+            || self.opaque_constants.contains(&expr)
+            || self.dt(expr).unknown
+        {
+            return;
+        }
+        const MSG: &str = "Expression in match pattern must be a constant expression, an identifier, or an attribute access (\"A.B\").";
+        let mut e = expr;
+        while let Kind::Subscript {
+            base,
+            index,
+            is_attribute,
+        } = self.node(e).kind
+        {
+            if !is_attribute {
+                // Godot reports it without a node: at its parser's last
+                // token, the end of the file.
+                let sure = [base, index]
+                    .into_iter()
+                    .flatten()
+                    .any(|c| self.surely_not_constant(c));
+                if sure {
+                    let line = self.p.eof_line;
+                    self.p.errors.push(crate::script::ParserError {
+                        message: MSG.into(),
+                        start_line: line,
+                        start_column: 1,
+                    });
+                }
+                return;
+            }
+            let Some(b) = base else {
+                return;
+            };
+            e = b;
+        }
+        if !matches!(self.node(e).kind, Kind::Identifier { .. }) && self.surely_not_constant(e) {
+            self.push_error(MSG, e);
+        }
+    }
+
     /// `update_array_literal_element_type` and
     /// `update_dictionary_literal_element_type`: an array or dictionary
     /// literal takes the element types of `container`, its elements are
@@ -3645,9 +3691,15 @@ impl<'a> Analyzer<'a> {
             return;
         };
         match kind {
-            PatternKind::Expression | PatternKind::Literal => {
+            PatternKind::Literal => {
                 if let Some(n) = node {
                     self.reduce_expression(n, false);
+                }
+            }
+            PatternKind::Expression => {
+                if let Some(n) = node {
+                    self.reduce_expression(n, false);
+                    self.check_pattern_expression(n);
                 }
             }
             PatternKind::Bind => {
