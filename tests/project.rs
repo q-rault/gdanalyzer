@@ -399,3 +399,15 @@ fn subscripts() {
     );
     assert!(!out.contains("line 6"), "{out}");
 }
+
+#[test]
+fn a_native_class_is_an_object() {
+    // `Node` as a value is a GDScriptNativeClass, which is a RefCounted.
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc take(o: Object) -> void:\n\tprint(o)\n\nfunc f() -> void:\n\ttake(Node)\n\tvar r: RefCounted = Node\n\tvar n: Node = Node\n\tprint(r, n)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(!out.contains("line 7") && !out.contains("line 8"), "{out}");
+    assert!(out.contains("line 9"), "{out}");
+}

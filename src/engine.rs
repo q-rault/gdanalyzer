@@ -258,6 +258,9 @@ impl Engine {
             }
             match self.classes.get(&c) {
                 Some(info) if !info.inherits.is_empty() => c = info.inherits.clone(),
+                // Not in extension_api.json: the type of a native class
+                // used as a value (`Node`).
+                None if c == "GDScriptNativeClass" => c = "RefCounted".to_string(),
                 _ => return false,
             }
         }
