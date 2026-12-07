@@ -196,6 +196,12 @@ pub struct Analyzer<'a> {
     /// The type Godot gives a function without a return type once its body
     /// is resolved (`decide_suite_type`), for this script's functions.
     inferred_returns: HashMap<NodeId, DataType>,
+    /// The identifier being looked up, where Godot reports a cyclic
+    /// reference (`resolve_class_member`'s `p_source`).
+    member_source: Option<NodeId>,
+    /// Members resolved from a lambda's body, which Godot resolves after
+    /// the member holding the lambda: no cyclic reference through it.
+    from_lambda_body: bool,
     /// The enum whose values are being resolved (`current_enum`).
     current_enum: Option<NodeId>,
     /// The index of the value `resolve_enum` is resolving.
@@ -469,6 +475,8 @@ impl<'a> Analyzer<'a> {
             owner_class: HashMap::new(),
             opaque_constants: HashSet::new(),
             inferred_returns: HashMap::new(),
+            member_source: None,
+            from_lambda_body: false,
             current_enum: None,
             current_enum_index: 0,
             enum_refs: HashSet::new(),
@@ -1071,7 +1079,7 @@ impl<'a> Analyzer<'a> {
                 t
             }
         };
-        let datatype = if datatype.is_set() || datatype.unknown {
+        let datatype = if datatype.is_set() || datatype.unknown || datatype.is_resolving() {
             datatype
         } else {
             DataType::unknown()
@@ -1772,11 +1780,31 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if self.resolving.contains(&node) {
-            // Cyclic reference: not ported, stay silent.
-            self.set_dt(node, DataType::unknown());
+            // Cyclic reference: the member's type is not set yet. In a
+            // lambda's body, which Godot resolves later, there is none.
+            let in_lambda = self.from_lambda_body || self.in_lambda_body();
+            if let Some(source) = self.member_source.filter(|_| !in_lambda) {
+                let name = self.name(self.assignable(node).unwrap().identifier);
+                self.push_error(
+                    format!("Could not resolve member \"{name}\": Cyclic reference."),
+                    source,
+                );
+                self.set_dt(
+                    node,
+                    DataType {
+                        kind: TypeKind::Resolving,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                self.set_dt(node, DataType::unknown());
+            }
             return;
         }
         self.resolving.insert(node);
+        let prev_source = self.member_source.take();
+        let prev_from_lambda = self.from_lambda_body;
+        self.from_lambda_body |= self.in_lambda_body();
         let owner = self.owner_class.get(&node).copied();
         let new_class = owner.or(self.current_class);
         let prev_class = std::mem::replace(&mut self.current_class, new_class);
@@ -1804,8 +1832,16 @@ impl<'a> Analyzer<'a> {
         self.static_context = prev_static;
         self.current_class = prev_class;
         self.current_function = prev_function;
+        self.member_source = prev_source;
+        self.from_lambda_body = prev_from_lambda;
         self.resolving.remove(&node);
         self.resolved.insert(node);
+    }
+
+    /// Whether the code being analyzed is a lambda's body.
+    fn in_lambda_body(&self) -> bool {
+        self.current_function
+            .is_some_and(|f| self.p.tree.function(f).source_lambda.is_some())
     }
 
     /// `check_class_member_name_conflict`, for the members that are not
@@ -2911,6 +2947,11 @@ impl<'a> Analyzer<'a> {
                     if init_type.is_hard_type() && init_type.is_variant() {
                         self.warn(node, "INFERENCE_ON_VARIANT", vec![kind.to_string()]);
                     }
+                } else if !init_type.is_set() {
+                    self.push_error(
+                        format!("Could not resolve type for {kind} \"{name}\"."),
+                        init,
+                    );
                 }
                 if !has_specified {
                     ty = init_type.clone();
@@ -4521,7 +4562,10 @@ impl<'a> Analyzer<'a> {
         if base.unknown && self.current_class.is_none() {
             return false;
         }
-        let hit = match self.lookup_in_class(&base, name, false) {
+        let prev_source = self.member_source.replace(id);
+        let lookup = self.lookup_in_class(&base, name, false);
+        self.member_source = prev_source;
+        let hit = match lookup {
             Lookup::Found(hit) => hit,
             Lookup::NotFound => return false,
             Lookup::Unknown => {
@@ -4573,6 +4617,10 @@ impl<'a> Analyzer<'a> {
     /// Gives an identifier (or attribute) the type of the member it names.
     fn apply_hit(&mut self, id: NodeId, hit: &Hit) {
         let mut t = hit.datatype.clone();
+        if t.is_resolving() && !t.unknown {
+            // A member in a cyclic reference: no type.
+            return self.set_dt(id, t);
+        }
         match hit.kind {
             HitKind::Member(MemberKind::Variable) => {
                 if let Some(n) = hit.local_node
