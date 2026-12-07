@@ -459,3 +459,31 @@ fn cycle_through_a_member_of_another_script() {
     let out = check(&p, "res://a.gd");
     assert!(!out.contains("ERROR"), "{out}");
 }
+
+#[test]
+fn a_missing_preload_is_reported_in_a_project_on_disk() {
+    // Checked against Godot 4.7.2, relative path included.
+    let root = std::env::temp_dir().join(format!("gdanalyzer-preload-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("project.godot"), "[application]\n").unwrap();
+    std::fs::write(root.join("sub/here.gd"), "extends Node\n").unwrap();
+    std::fs::write(
+        root.join("sub/a.gd"),
+        "extends Node\nconst A = preload(\"nope.gd\")\nconst B = preload(\"here.gd\")\n",
+    )
+    .unwrap();
+    let p = gdanalyzer::project::Project::open(&root);
+    let out = p.check_like_godot_tests("res://sub/a.gd").unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        out.contains(">> ERROR at line 2: Preload file \"res://sub/nope.gd\" does not exist."),
+        "{out}"
+    );
+    assert_eq!(out.matches(">> ERROR").count(), 1, "{out}");
+    // In memory, a file can't be known not to exist.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\nconst A = preload(\"res://icon.png\")\n",
+    )]);
+    assert!(!check(&p, "res://a.gd").contains("ERROR"));
+}

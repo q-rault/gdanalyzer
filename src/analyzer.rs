@@ -4484,6 +4484,15 @@ impl<'a> Analyzer<'a> {
         if let Kind::Preload { resolved_path, .. } = &mut self.p.tree[expr].kind {
             *resolved_path = resolved.clone();
         }
+        // `ResourceLoader::exists`, known only for a project on disk.
+        if resolved.starts_with("res://")
+            && self
+                .project
+                .is_some_and(|project| project.is_on_disk() && !project.exists(&resolved))
+        {
+            self.push_error(format!("Preload file \"{resolved}\" does not exist."), p);
+            return;
+        }
         if resolved.ends_with(".gd") && (self.project.is_some() || resolved == self.p.script_path) {
             let t = self.script_head_type(&resolved);
             self.set_dt(expr, t);

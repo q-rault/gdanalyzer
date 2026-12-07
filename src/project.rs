@@ -179,6 +179,12 @@ impl Project {
         Some(script)
     }
 
+    /// Whether the project is a folder on disk: only then can a file be
+    /// known not to exist.
+    pub(crate) fn is_on_disk(&self) -> bool {
+        self.root.is_some()
+    }
+
     /// Whether the script at `path` is being analyzed: a dependency cycle
     /// reached it again.
     pub(crate) fn is_in_progress(&self, path: &str) -> bool {
