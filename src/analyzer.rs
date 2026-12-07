@@ -5316,7 +5316,15 @@ impl<'a> Analyzer<'a> {
             return self.set_dt(expr, DataType::unknown());
         }
         if base_type.is_variant() || (!base_type.is_hard_type() && !is_self) {
-            // A call on a Variant: unsafe, not checked.
+            // A call on a Variant: unsafe, not checked. Godot finds no
+            // method on a Variant and warns.
+            if base_type.kind == TypeKind::Variant && !is_self && !is_super {
+                self.warn(
+                    expr,
+                    "UNSAFE_METHOD_ACCESS",
+                    vec![function_name.clone(), base_type.to_string()],
+                );
+            }
             if !is_self && !base_type.is_hard_type() && Self::is_object(&base_type) {
                 return self.set_dt(expr, DataType::unknown());
             }
@@ -5505,6 +5513,7 @@ impl<'a> Analyzer<'a> {
                         .get(base_type.builtin_type.name())
                         .and_then(|b| b.members.get(function_name))
                         .map(|t| self.engine_type(t)),
+                    TypeKind::Variant => None,
                     _ => return,
                 };
                 match callee_type {
