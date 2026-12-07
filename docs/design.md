@@ -214,7 +214,8 @@ before and after a change (`just lowering-dump`).
   are not typed. `gdsyntax::project` has no API for the class map alone,
   so `Project::open` reads each script's `class_name` with
   `gdsyntax::project::parse_script`.
-- Enums of scripts are types; an enum with a value the port can't fold
+- Enums of scripts and of the engine are types; a script's enum with a
+  value the port can't fold
   (an operator it doesn't evaluate) is an unknown type. Constants hold
   scalars and strings only, so constant arrays and dictionaries can't be
   subscripted or folded.

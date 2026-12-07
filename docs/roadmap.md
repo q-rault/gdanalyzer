@@ -39,12 +39,13 @@ project-level uses need script classes and inheritance first.
    gdsyntax's tree).
 2. Done: the lowering walks a flattened tree once (7 ms instead of 29 ms
    over Godot's tests).
-3. Carry on with the analyzer: native and built-in enums as types
-   (`Node.ProcessMode`, `Vector3.Axis`), constant arrays and dictionaries
-   (for constant subscripts), literal element types of typed arrays and
-   dictionaries, `await`, abstract classes and method overrides, `@export`
-   checks (script classes, calls, enums, subscripts, casts and returns are
-   done).
+3. Carry on with the analyzer: 484 of Godot's 496 analyzer tests match
+   exactly. Left: confusable identifiers (they need Unicode's confusables
+   data), cyclic references, constant evaluation (constant arrays and
+   dictionaries, utility functions on constants), getter and setter types,
+   local constants as types, and a few warnings
+   (`CONFUSABLE_CAPTURE_REASSIGNMENT`,
+   `CONFUSABLE_TEMPORARY_MODIFICATION`).
 4. Done: gdsyntax's `Error` nodes are lowered to *unknown* types, so code
    being typed is analyzed, and a scope error placed before a syntax error
    is reported first, as Godot does.
@@ -68,8 +69,12 @@ project-level uses need script classes and inheritance first.
   `self`; calls (`reduce_call`, `validate_call_arg`) to script methods,
   native and built-in methods, utility and GDScript functions and built-in
   constructors, with their arity, argument types, return values and
-  static, abstract, virtual and `super` errors; script enums, named and
-  unnamed, as types and values (`Enum.VALUE`); returns
+  static, abstract, virtual and `super` errors; enums of scripts (named and
+  unnamed) and of the engine (global, built-in and native) as types and
+  values (`Enum.VALUE`); `await` types and lambdas; abstract classes and
+  override signatures; variable and class annotations (`@export` checks,
+  `@onready`, `@tool`, `@static_unload`); typed array and dictionary
+  literals; `for` loop variables; `get_node` shorthands; returns
   (`resolve_return`); casts (`reduce_cast`); subscripts with an index; and
   the unused, shadowing (base scripts included), confusable, narrowing,
   integer division, missing tool, unsafe property, method, call argument
@@ -77,7 +82,6 @@ project-level uses need script classes and inheritance first.
   missing await, unsafe void return and enum (`INT_AS_ENUM_*`,
   `ENUM_VARIABLE_WITHOUT_DEFAULT`) warnings.
 
-Not ported yet: native and built-in enums as types, constant arrays and
-dictionaries, `await` types, lambdas' captures, abstract classes and
-override signatures, `@export` checks, getters and setters, some
-`UNSAFE_*` warnings, autoloads as types, non-GDScript resources.
+Not ported yet: constant arrays and dictionaries, getters and setters'
+types, cyclic references, confusable identifiers, autoloads as types,
+non-GDScript resources.
