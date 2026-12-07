@@ -1,0 +1,401 @@
+//! Scripts analyzed within a project: script classes as types, inheritance
+//! from scripts, and member lookup through it.
+
+use gdanalyzer::project::Project;
+
+fn project(files: &[(&str, &str)]) -> Project {
+    let mut p = Project::new();
+    for (path, source) in files {
+        p.add_script(path, source);
+    }
+    p
+}
+
+fn check(p: &Project, path: &str) -> String {
+    p.check_like_godot_tests(path).expect("script exists")
+}
+
+const ACTOR: &str = "\
+class_name Actor
+extends Node
+
+const SPEED := 4.0
+var health: int = 10
+signal died
+
+func hit(amount: int) -> int:
+\thealth -= amount
+\treturn health
+
+class Stats:
+\tvar armor: int = 0
+";
+
+#[test]
+fn global_class_is_a_type() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tvar node: Node = actor\n\tvar text: String = actor\n\tprint(node, text)\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.starts_with("GDTEST_ANALYZER_ERROR"), "{out}");
+    assert!(
+        out.contains(
+            "line 5: Cannot assign a value of type Actor to variable \"text\" with specified type String."
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("line 4"), "Actor is a Node: {out}");
+}
+
+#[test]
+fn a_class_is_not_its_unrelated_class() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        ("res://item.gd", "class_name Item\nextends RefCounted\n"),
+        (
+            "res://main.gd",
+            "func f(actor: Actor) -> void:\n\tvar item: Item = actor\n\tprint(item)\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains(
+            "Cannot assign a value of type Actor to variable \"item\" with specified type Item."
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn members_are_inherited_from_a_global_class() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://player.gd",
+            "extends Actor\n\nfunc _ready() -> void:\n\tvar a: String = health\n\tvar b: float = SPEED\n\tprint(a, b, name)\n",
+        ),
+    ]);
+    let out = check(&p, "res://player.gd");
+    assert_eq!(
+        out,
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 4: Cannot assign a value of type int to variable \"a\" with specified type String.\n"
+    );
+}
+
+#[test]
+fn members_are_inherited_from_a_script_path() {
+    let p = project(&[
+        ("res://actors/actor.gd", ACTOR),
+        (
+            "res://actors/player.gd",
+            "extends \"actor.gd\"\n\nfunc _ready() -> void:\n\tvar a: String = health\n\tprint(a)\n",
+        ),
+        (
+            "res://enemy.gd",
+            "extends \"./actors/player.gd\"\n\nfunc _process(_delta: float) -> void:\n\tvar s: Stats = Stats.new()\n\tvar a: String = s.armor\n\tprint(a)\n",
+        ),
+    ]);
+    let out = check(&p, "res://actors/player.gd");
+    assert!(
+        out.contains("line 4: Cannot assign a value of type int"),
+        "{out}"
+    );
+    let out = check(&p, "res://enemy.gd");
+    assert!(
+        out.contains("line 5: Cannot assign a value of type int"),
+        "{out}"
+    );
+}
+
+#[test]
+fn inner_classes_of_another_script() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "func f(stats: Actor.Stats) -> void:\n\tvar armor: String = stats.armor\n\tvar x: Actor.Missing\n\tprint(armor, x)\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("line 2: Cannot assign a value of type int to variable \"armor\""),
+        "{out}"
+    );
+    assert!(
+        out.contains("line 3: Could not find type \"Missing\" under base \"Actor\"."),
+        "{out}"
+    );
+}
+
+#[test]
+fn preloaded_scripts_are_types() {
+    let p = project(&[
+        ("res://lib/actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "const A = preload(\"lib/actor.gd\")\n\nfunc f(a: A) -> void:\n\tvar s: String = A.SPEED\n\tvar h: int = a.health\n\tprint(s, h)\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert_eq!(
+        out,
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 4: Cannot assign a value of type \"float\" as \"String\".\n>> ERROR at line 4: Cannot assign a value of type float to variable \"s\" with specified type String.\n"
+    );
+}
+
+#[test]
+fn shadowing_a_member_of_a_script_base() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://player.gd",
+            "extends Actor\n\nfunc f() -> void:\n\tvar health := 3\n\tprint(health)\n",
+        ),
+    ]);
+    let out = check(&p, "res://player.gd");
+    assert!(
+        out.contains("(SHADOWED_VARIABLE_BASE_CLASS) The local variable \"health\" is shadowing an already-declared variable at line 5 in the base class \"Actor\"."),
+        "{out}"
+    );
+}
+
+#[test]
+fn unknown_and_missing_scripts_stay_silent() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends \"res://missing.gd\"\n\nfunc f() -> void:\n\tvar a: String = anything\n\tprint(a, more.stuff)\n",
+    )]);
+    assert_eq!(check(&p, "res://main.gd"), "GDTEST_OK\n");
+}
+
+#[test]
+fn dependency_cycles_are_safe() {
+    let p = project(&[
+        (
+            "res://a.gd",
+            "class_name A\nconst B_SCRIPT = preload(\"b.gd\")\nvar b: B\n\nfunc f() -> int:\n\treturn b.value\n",
+        ),
+        (
+            "res://b.gd",
+            "class_name B\nconst A_SCRIPT = preload(\"a.gd\")\nvar value: int = 1\nvar a: A\n\nfunc g() -> void:\n\tprint(a.b)\n",
+        ),
+        ("res://c.gd", "extends \"d.gd\"\n"),
+        ("res://d.gd", "extends \"c.gd\"\n"),
+    ]);
+    assert_eq!(check(&p, "res://a.gd"), "GDTEST_OK\n");
+    assert_eq!(check(&p, "res://b.gd"), "GDTEST_OK\n");
+    // Godot reports the cycle; the port stays silent, without looping.
+    assert!(!check(&p, "res://c.gd").contains("PANIC"));
+}
+
+#[test]
+fn missing_base_class_is_reported_in_a_project() {
+    let p = project(&[("res://main.gd", "extends Nothing\n")]);
+    assert_eq!(
+        check(&p, "res://main.gd"),
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 1: Could not find base class \"Nothing\".\n"
+    );
+}
+
+#[test]
+fn project_from_disk() {
+    let dir = std::env::temp_dir().join(format!("gdanalyzer-project-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("actors")).unwrap();
+    std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+    std::fs::write(dir.join("project.godot"), "config_version=5\n").unwrap();
+    std::fs::write(dir.join("actors/actor.gd"), ACTOR).unwrap();
+    std::fs::write(dir.join(".hidden/other.gd"), "class_name Hidden\n").unwrap();
+    std::fs::write(
+        dir.join("main.gd"),
+        "extends Actor\n\nfunc f() -> void:\n\tvar a: String = health\n\tprint(a)\n",
+    )
+    .unwrap();
+    let p = Project::open(&dir);
+    assert_eq!(p.class_path("Actor"), Some("res://actors/actor.gd"));
+    assert_eq!(p.class_path("Hidden"), None);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("line 4: Cannot assign a value of type int"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn calls_to_script_methods_check_arguments() {
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tactor.hit()\n\tactor.hit(1, 2)\n\tactor.hit(\"a\")\n\tvar left: int = actor.hit(1)\n\tprint(left)\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Too few arguments for \"hit()\" call. Expected at least 1 but received 0."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Too many arguments for \"hit()\" call. Expected at most 1 but received 2."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Invalid argument for \"hit()\" function: argument 1 should be \"int\" but is \"String\"."),
+        "{out}"
+    );
+    assert!(!out.contains("line 7"), "{out}");
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tactor.jump()\n\tjump()\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Function \"jump()\" not found in base self."),
+        "{out}"
+    );
+    // Errors hide warnings in the report: check the unsafe call alone.
+    let p = project(&[
+        ("res://actor.gd", ACTOR),
+        (
+            "res://main.gd",
+            "extends Node\n\nfunc f(actor: Actor) -> void:\n\tactor.jump()\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.contains("UNSAFE_METHOD_ACCESS"), "{out}");
+}
+
+#[test]
+fn calls_to_engine_and_utility_functions() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc _ready() -> void:\n\tvar x = print(1)\n\tadd_child()\n\tvar n := 1\n\tvar v := Vector2(n, n, n)\n\tfree()\n\tprint(x, v)\n\nfunc g() -> void:\n\treturn print(2)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Cannot get return value of call to \"print()\" because it returns \"void\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Too few arguments for \"add_child()\" call."),
+        "{out}"
+    );
+    assert!(
+        out.contains("No constructor of \"Vector2\" matches the signature"),
+        "{out}"
+    );
+    // `free()` exists, and a void call may be returned from a void function.
+    assert!(!out.contains("free"), "{out}");
+    assert!(!out.contains("line 12"), "{out}");
+}
+
+#[test]
+fn script_enums_are_types() {
+    let p = project(&[
+        (
+            "res://items.gd",
+            "class_name Items\n\nenum Kind { SWORD, SHIELD = 5, BOW }\nenum { LOOSE }\n",
+        ),
+        (
+            "res://main.gd",
+            "extends Node\n\nenum Other { A, B }\n\nfunc f(kind: Items.Kind) -> Items.Kind:\n\tvar k: Items.Kind = Other.A\n\tkind = Items.Kind.BOW\n\tvar n: int = Items.Kind.SHIELD\n\tprint(k, n, Items.Kind.MISSING)\n\treturn Other.B\n",
+        ),
+    ]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Cannot assign a value of type main.gd.Other to variable \"k\" with specified type Items.Kind."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot find member \"MISSING\" in base \"Items.Kind\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot return value of type \"main.gd.Other\" because the function return type is \"Items.Kind\"."),
+        "{out}"
+    );
+    assert!(!out.contains("line 7"), "{out}");
+    assert!(!out.contains("line 8"), "{out}");
+}
+
+#[test]
+fn enum_warnings() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nenum E { A = 1, B = A + 1 }\nvar e: E\nvar f: E = 0\n\nfunc g() -> void:\n\tprint(e, f)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.contains("ENUM_VARIABLE_WITHOUT_DEFAULT"), "{out}");
+    assert!(out.contains("INT_AS_ENUM_WITHOUT_CAST"), "{out}");
+    assert!(out.contains("INT_AS_ENUM_WITHOUT_MATCH"), "{out}");
+}
+
+#[test]
+fn casts() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc f(n: int, r: RefCounted, o: Object, v) -> void:\n\tprint(n as Array, n as Node, r as int, o as Node)\n\tvar s := \"1\" as int\n\tprint(s, v as int)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Invalid cast. Cannot convert from \"int\" to \"Array\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Invalid cast. Cannot convert from \"int\" to \"Node\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Invalid cast. Cannot convert from \"RefCounted\" to \"int\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot cast a value of type \"String\" as \"int\"."),
+        "{out}"
+    );
+    // A downcast between objects is valid.
+    assert!(!out.contains("\"Object\" to \"Node\""), "{out}");
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nenum E { A }\n\nfunc f(v) -> void:\n\tprint(v as int, 3 as E)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(out.contains("UNSAFE_CAST"), "{out}");
+    assert!(out.contains("INT_AS_ENUM_WITHOUT_MATCH"), "{out}");
+}
+
+#[test]
+fn subscripts() {
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nfunc f(a: Array[int], n: int, v: Vector2, node: Node) -> void:\n\tprint(a[true], n[0], node[0])\n\tvar x: String = a[0]\n\tvar y: float = v[0]\n\tprint(x, y)\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(
+        out.contains("Invalid index type \"bool\" for a base of type \"Array[int]\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Cannot use subscript operator on a base of type \"int\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Only \"String\" or \"StringName\" can be used as index for type \"Node\", but received \"int\"."),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "Cannot assign a value of type int to variable \"x\" with specified type String."
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("line 6"), "{out}");
+}

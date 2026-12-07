@@ -48,6 +48,7 @@ pub mod ast;
 pub mod conformance;
 pub mod engine;
 pub mod lower;
+pub mod project;
 pub mod script;
 pub mod types;
 pub mod variant;
@@ -55,15 +56,27 @@ pub mod warning;
 
 /// What Godot's GDScript test runner prints for a script, without what the
 /// script prints when it runs: the status line, then errors or warnings.
+///
+/// The script is analyzed alone: other scripts' `class_name`s are names
+/// without types (see [`analyzer::set_global_classes`]). To analyze it within
+/// its project, use [`project::Project::check_like_godot_tests`].
 pub fn check_like_godot_tests(source: &str, path: &str) -> String {
     let mut parser = lower::parse(source, path);
     parser.apply_pending_warnings();
-    if !parser.errors.is_empty() {
+    let parsed = parser.errors.is_empty();
+    if parsed {
+        analyzer::Analyzer::new(&mut parser).analyze();
+        parser.apply_pending_warnings();
+    }
+    report_like_godot_tests(&parser, parsed)
+}
+
+/// The report of [`check_like_godot_tests`] for a script already analyzed;
+/// `parsed` tells whether it parsed without errors (and was analyzed).
+pub fn report_like_godot_tests(parser: &script::ParsedScript, parsed: bool) -> String {
+    if !parsed {
         return format!("GDTEST_PARSER_ERROR\n{}\n", parser.errors[0].message);
     }
-    let mut analyzer = analyzer::Analyzer::new(&mut parser);
-    analyzer.analyze();
-    parser.apply_pending_warnings();
     if !parser.errors.is_empty() {
         let mut errors = parser.errors.clone();
         errors.sort_by_key(|e| e.start_line);
