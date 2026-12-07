@@ -682,6 +682,12 @@ impl<'a> Analyzer<'a> {
             self.p.tree.class_mut(class).base_type = base;
             self.set_dt(class, class_type);
         }
+        // Class annotations (`@abstract`), applied once the base is known.
+        if Some(class) != self.p.head {
+            for ann in self.node(class).annotations.clone() {
+                self.p.apply_annotation(ann, Some(class));
+            }
+        }
         self.current_class = prev_class;
         self.inheritance_resolving.remove(&class);
         self.inheritance_resolved.insert(class);
@@ -1228,12 +1234,6 @@ impl<'a> Analyzer<'a> {
         self.resolve_class_inheritance(class);
 
         let members = self.p.tree.class(class).members.clone();
-        // Member annotations (`@abstract`...) are applied by the analyzer.
-        if Some(class) != self.p.head {
-            for ann in self.node(class).annotations.clone() {
-                self.p.apply_annotation(ann, Some(class));
-            }
-        }
         for m in &members {
             if matches!(
                 m.kind,
@@ -1340,9 +1340,83 @@ impl<'a> Analyzer<'a> {
                 _ => {}
             }
         }
+        self.check_abstract_implementation(class);
 
         self.current_class = prev_class;
         self.current_function = prev_function;
+    }
+
+    /// The end of `resolve_class_interface`: a class that isn't abstract
+    /// must not have abstract methods, nor leave one of its abstract bases'
+    /// unimplemented.
+    fn check_abstract_implementation(&mut self, class: NodeId) {
+        if self.p.has_syntax_errors || self.p.tree.class(class).is_abstract {
+            return;
+        }
+        let display_name = |tree: &Tree, c: NodeId| {
+            let data = tree.class(c);
+            match data.identifier {
+                Some(i) => tree.name_of(i).to_string(),
+                None => data.fqcn.rsplit('/').next().unwrap_or_default().to_string(),
+            }
+        };
+        let class_name = display_name(&self.p.tree, class);
+        let mut implemented: HashSet<String> = HashSet::new();
+        let mut current = Some(ClassRef {
+            script: None,
+            id: class,
+        });
+        while let Some(c) = current {
+            let is_self = c.script.is_none() && c.id == class;
+            let tree = self.tree_of(&c);
+            let data = tree.class(c.id);
+            let class_abstract = data.is_abstract
+                || tree[c.id]
+                    .annotations
+                    .iter()
+                    .any(|&a| matches!(&tree[a].kind, Kind::Annotation { name, .. } if name == "@abstract"));
+            if !is_self && !class_abstract {
+                break;
+            }
+            for m in &data.members {
+                if m.kind != MemberKind::Function {
+                    continue;
+                }
+                let Kind::Function(f) = &tree[m.node].kind else {
+                    continue;
+                };
+                let is_abstract = f.is_abstract
+                    || !f.is_static
+                        && tree[m.node].annotations.iter().any(|&a| {
+                            matches!(&tree[a].kind, Kind::Annotation { name, .. } if name == "@abstract")
+                        });
+                if !is_abstract {
+                    implemented.insert(m.name.clone());
+                    continue;
+                }
+                let msg = if is_self {
+                    format!(
+                        "Class \"{class_name}\" is not abstract but contains abstract methods. Mark the class as \"@abstract\" or remove \"@abstract\" from all methods in this class."
+                    )
+                } else if !implemented.contains(&m.name) {
+                    let base_name = display_name(tree, c.id);
+                    format!(
+                        "Class \"{class_name}\" must implement \"{base_name}.{}()\" and other inherited abstract methods or be marked as \"@abstract\".",
+                        m.name
+                    )
+                } else {
+                    continue;
+                };
+                self.push_error(msg, class);
+                return;
+            }
+            let base = data.base_type.clone();
+            current = if base.unknown {
+                None
+            } else {
+                self.class_ref(&base)
+            };
+        }
     }
 
     /// `make_class_enum_type`, for an enum of a class of this script.
@@ -2984,7 +3058,25 @@ impl<'a> Analyzer<'a> {
             return;
         }
         self.p.tree.function_mut(f).resolved_body = true;
-        let Some(body) = self.p.tree.function(f).body else {
+        let fd = self.p.tree.function(f);
+        let body = fd.body;
+        let empty = body.is_none_or(|b| self.p.tree.suite(b).statements.is_empty());
+        let (is_lambda, is_abstract) = (fd.source_lambda.is_some(), fd.is_abstract);
+        if !self.p.has_syntax_errors {
+            if empty {
+                if is_lambda {
+                    self.push_error("A lambda function must have a \":\" followed by a body.", f);
+                } else if !is_abstract {
+                    self.push_error("A function must either have a \":\" followed by a body, or be marked as \"@abstract\".", f);
+                }
+            } else if is_abstract && let Some(b) = body {
+                self.push_error("An abstract function cannot have a body.", b);
+            }
+        }
+        if empty || is_abstract {
+            return;
+        }
+        let Some(body) = body else {
             return;
         };
         let prev_function = self.current_function.replace(f);
