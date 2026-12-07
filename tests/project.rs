@@ -411,3 +411,14 @@ fn a_native_class_is_an_object() {
     assert!(!out.contains("line 7") && !out.contains("line 8"), "{out}");
     assert!(out.contains("line 9"), "{out}");
 }
+
+#[test]
+fn enum_values_are_indices() {
+    // Checked against Godot 4.7.2: no error.
+    let p = project(&[(
+        "res://main.gd",
+        "extends Node\n\nenum E { A, B }\n\nfunc f() -> void:\n\tvar b: Array = [1, 2]\n\tb[E.A] = 3\n\tvar e: E = E.B\n\tprint(b[e], b[SIDE_TOP], b[TYPE_NIL])\n",
+    )]);
+    let out = check(&p, "res://main.gd");
+    assert!(!out.contains("ERROR"), "{out}");
+}

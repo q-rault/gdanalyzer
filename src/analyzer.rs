@@ -1177,16 +1177,43 @@ impl<'a> Analyzer<'a> {
             );
         }
         if self
-            .native_has(native.to_string(), |i| {
-                i.constants.contains_key(name)
-                    || i.enums.contains(name)
-                    || i.enum_values.contains(name)
-            })
+            .native_has(native.to_string(), |i| i.enums.contains(name))
             .is_some()
         {
-            let mut t = DataType::unknown();
-            t.is_constant = true;
-            return hit(HitKind::NativeConstant, t);
+            return hit(
+                HitKind::NativeConstant,
+                self.native_enum_type(name, native, true),
+            );
+        }
+        if let Some(owner) = self.native_has(native.to_string(), |i| {
+            i.constants.contains_key(name) || i.enum_values.contains(name)
+        }) {
+            let info = &self.e.classes[&owner];
+            let in_enum = info
+                .enum_members
+                .iter()
+                .find_map(|(e, vals)| vals.iter().find(|(n, _)| n == name).map(|(_, v)| (e, *v)));
+            let (datatype, value) = match (in_enum, info.constants.get(name)) {
+                (Some((e, v)), _) => (self.native_enum_type(e, &owner, false), v),
+                (None, Some(&v)) => (
+                    DataType::builtin(VariantType::Int, TypeSource::AnnotatedExplicit),
+                    v,
+                ),
+                (None, None) => (DataType::unknown(), 0),
+            };
+            if datatype.unknown {
+                let mut t = DataType::unknown();
+                t.is_constant = true;
+                return hit(HitKind::NativeConstant, t);
+            }
+            return Lookup::Found(Box::new(Hit {
+                kind: HitKind::NativeConstant,
+                datatype,
+                value: Some(Variant::Int(value)),
+                is_static: false,
+                local_node: None,
+                script_value: None,
+            }));
         }
         Lookup::NotFound
     }
@@ -3810,7 +3837,7 @@ impl<'a> Analyzer<'a> {
                 base,
                 index,
                 is_attribute,
-            } => self.reduce_subscript(expr, base, index, is_attribute),
+            } => self.reduce_subscript(expr, base, index, is_attribute, can_be_builtin),
             Kind::Lambda { function, .. } => {
                 self.resolve_function_signature(function);
                 self.resolve_function_body(function);
@@ -4075,12 +4102,18 @@ impl<'a> Analyzer<'a> {
             self.set_dt(id, t);
             return;
         }
-        if self.is_autoload(&name) || self.e.global_enums.contains(&name) {
+        if self.is_autoload(&name) {
             self.set_dt(id, DataType::unknown());
             return;
         }
-        if self.e.global_enum_values.contains_key(&name) {
-            self.set_dt(id, DataType::unknown());
+        if let Some((enum_name, value)) = self.e.global_enum_values.get(&name).cloned() {
+            let t = self.engine_enum_type(&enum_name, false);
+            if !t.unknown {
+                self.p.tree[id].is_constant = true;
+                self.p.tree[id].reduced_value = Variant::Int(value);
+                self.enum_refs.insert(id);
+            }
+            self.set_dt(id, t);
             return;
         }
         let float_constant = match name.as_str() {
@@ -4096,6 +4129,16 @@ impl<'a> Analyzer<'a> {
             self.set_dt(id, type_from_variant(&Variant::Float(v)));
             return;
         }
+        if self.e.global_enums.contains(&name) {
+            self.set_dt(id, self.engine_enum_type(&name, true));
+            if !can_be_builtin {
+                self.push_error(
+                    format!("Global enum \"{name}\" cannot be used on its own."),
+                    id,
+                );
+            }
+            return;
+        }
         if self.e.utility_functions.contains_key(&name) || gdscript_function(&name).is_some() {
             self.set_dt(
                 id,
@@ -4104,7 +4147,17 @@ impl<'a> Analyzer<'a> {
             return;
         }
         if can_be_builtin && name == "Variant" {
-            self.set_dt(id, DataType::unknown());
+            // For nested enums (`Variant.Type`).
+            self.set_dt(
+                id,
+                DataType {
+                    kind: TypeKind::Variant,
+                    type_source: TypeSource::AnnotatedExplicit,
+                    is_meta_type: true,
+                    is_pseudo_type: true,
+                    ..Default::default()
+                },
+            );
             return;
         }
         self.push_error(
@@ -4209,6 +4262,14 @@ impl<'a> Analyzer<'a> {
             }
             HitKind::Member(MemberKind::Enum) if !t.unknown => {
                 // A constant Dictionary, without its value here.
+                self.enum_refs.insert(id);
+            }
+            HitKind::NativeConstant if !t.unknown => {
+                // An engine enum, or an integer constant with its value.
+                if let Some(v) = &hit.value {
+                    self.p.tree[id].is_constant = true;
+                    self.p.tree[id].reduced_value = v.clone();
+                }
                 self.enum_refs.insert(id);
             }
             HitKind::Member(MemberKind::Enum | MemberKind::EnumValue) | HitKind::NativeConstant => {
@@ -4673,7 +4734,7 @@ impl<'a> Analyzer<'a> {
             _ => {}
         }
         if let Some(e) = name.strip_prefix("enum::") {
-            return self.engine_enum_type(e);
+            return self.engine_enum_type(e, false);
         }
         if name.starts_with("bitfield::") {
             return DataType::builtin(VariantType::Int, hard);
@@ -4712,7 +4773,9 @@ impl<'a> Analyzer<'a> {
 
     /// `make_enum_type` for an enum of the engine: "Error", "Node.ProcessMode",
     /// "Variant.Type", "Vector3.Axis".
-    fn engine_enum_type(&self, qualified: &str) -> DataType {
+    /// With `meta`, the enum itself (`make_*_enum_type` with `p_meta`): a
+    /// pseudo type, not a Dictionary.
+    fn engine_enum_type(&self, qualified: &str, meta: bool) -> DataType {
         let (base, name) = match qualified.rsplit_once('.') {
             Some((b, n)) if !self.e.global_enums.contains(qualified) => (b, n),
             _ => ("", qualified),
@@ -4732,12 +4795,28 @@ impl<'a> Analyzer<'a> {
         };
         DataType {
             kind: TypeKind::Enum,
-            builtin_type: VariantType::Int,
+            builtin_type: if meta {
+                VariantType::Nil
+            } else {
+                VariantType::Int
+            },
             type_source: TypeSource::AnnotatedExplicit,
             enum_type: name.to_string(),
             native_type: qualified.to_string(),
             enum_values: values.clone(),
+            is_meta_type: meta,
+            is_pseudo_type: meta,
+            is_constant: meta,
             ..Default::default()
+        }
+    }
+
+    /// `make_native_enum_type`: the enum `name` of `native` or of the parent
+    /// that declares it.
+    fn native_enum_type(&self, name: &str, native: &str, meta: bool) -> DataType {
+        match self.native_has(native.to_string(), |i| i.enums.contains(name)) {
+            Some(owner) => self.engine_enum_type(&format!("{owner}.{name}"), meta),
+            None => DataType::unknown(),
         }
     }
 
@@ -5301,7 +5380,7 @@ impl<'a> Analyzer<'a> {
                     m
                 }
                 None => {
-                    self.reduce_expression_ex(b, false, true);
+                    self.reduce_expression(b, false);
                     is_self = matches!(self.node(b).kind, Kind::SelfNode { .. });
                     self.dt(b)
                 }
@@ -5314,6 +5393,35 @@ impl<'a> Analyzer<'a> {
         };
         if base_type.unknown {
             return self.set_dt(expr, DataType::unknown());
+        }
+        if base_type.kind == TypeKind::Enum && base_type.is_meta_type && !is_super {
+            return self.call_on_enum(expr, callee, &function_name, &base_type);
+        }
+        if base_type.kind == TypeKind::Variant
+            && base_type.is_hard_type()
+            && base_type.is_meta_type
+            && !base_type.native_type.is_empty()
+            && !self.e.class_exists(&base_type.native_type)
+        {
+            // An engine enum that was used on its own (`Vector3.Axis.size()`).
+            self.push_error(
+                format!(
+                    "Native class {} used in script doesn't exist or isn't exposed.",
+                    base_type.native_type
+                ),
+                expr,
+            );
+            self.push_error(
+                format!("Static function \"{function_name}()\" not found in base \"{base_type}\"."),
+                expr,
+            );
+            return self.set_dt(
+                expr,
+                DataType {
+                    kind: TypeKind::Variant,
+                    ..Default::default()
+                },
+            );
         }
         if base_type.is_variant() || (!base_type.is_hard_type() && !is_self) {
             // A call on a Variant: unsafe, not checked. Godot finds no
@@ -5475,6 +5583,63 @@ impl<'a> Analyzer<'a> {
         self.set_dt(expr, call_type);
     }
 
+    /// A call on an enum (`get_function_signature` and the not-found
+    /// errors of `reduce_call`): a script's enum is a constant Dictionary,
+    /// an engine's enum has no methods.
+    fn call_on_enum(
+        &mut self,
+        expr: NodeId,
+        callee: Option<NodeId>,
+        function_name: &str,
+        base_type: &DataType,
+    ) {
+        let at = callee.unwrap_or(expr);
+        let enum_name = &base_type.enum_type;
+        let method = if base_type.builtin_type == VariantType::Dictionary {
+            self.e
+                .builtins
+                .get("Dictionary")
+                .and_then(|d| d.methods.get(function_name))
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(m) = method {
+            if !m.is_static && !m.flag {
+                self.push_error(
+                    format!("Cannot call non-const Dictionary function \"{function_name}()\" on enum \"{enum_name}\"."),
+                    expr,
+                );
+            }
+            let ret = self.sig_from_engine(&m, false).ret;
+            return self.set_dt(expr, ret);
+        }
+        if base_type.builtin_type == VariantType::Dictionary {
+            self.push_error(
+                format!("Enums only have Dictionary built-in methods. Function \"{function_name}()\" does not exist for enum \"{enum_name}\"."),
+                at,
+            );
+        } else {
+            self.push_error(
+                format!("The native enum \"{enum_name}\" does not behave like Dictionary and does not have methods of its own."),
+                at,
+            );
+        }
+        if base_type.is_hard_type() {
+            self.push_error(
+                format!("Static function \"{function_name}()\" not found in base \"{base_type}\"."),
+                expr,
+            );
+        }
+        self.set_dt(
+            expr,
+            DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            },
+        );
+    }
+
     /// The end of `reduce_call` when no function has the name: maybe it
     /// names something else.
     #[allow(clippy::too_many_arguments)]
@@ -5599,6 +5764,27 @@ impl<'a> Analyzer<'a> {
         if bt.unknown {
             return DataType::unknown();
         }
+        if bt.kind == TypeKind::Variant && bt.is_hard_type() && bt.is_meta_type && bt.is_pseudo_type
+        {
+            // `Variant.Type`: a global enum with a pseudo base.
+            if let Kind::Identifier {
+                name: base_name, ..
+            } = &self.node(base).kind
+            {
+                let enum_name = format!("{base_name}.{name}");
+                if self.e.global_enums.contains(&enum_name) {
+                    return self.engine_enum_type(&enum_name, true);
+                }
+            }
+            self.push_error(
+                format!("Cannot find member \"{name}\" in base \"Variant\"."),
+                attr,
+            );
+            return DataType {
+                kind: TypeKind::Variant,
+                ..Default::default()
+            };
+        }
         if bt.is_variant() || !bt.is_hard_type() {
             return DataType {
                 kind: TypeKind::Variant,
@@ -5625,6 +5811,29 @@ impl<'a> Analyzer<'a> {
                         let mut t = DataType::builtin(t, TypeSource::AnnotatedExplicit);
                         t.is_constant = true;
                         return t;
+                    }
+                    let type_name = bt.builtin_type.name();
+                    if let Some(info) = self.e.builtins.get(type_name) {
+                        // An enum value (`Vector3.AXIS_X`), then an enum.
+                        let value = info.enum_members.iter().find_map(|(e, vals)| {
+                            vals.iter()
+                                .find(|(n, _)| n == name)
+                                .map(|(_, v)| (e.clone(), *v))
+                        });
+                        if let Some((e, v)) = value {
+                            let t = self.engine_enum_type(&format!("{type_name}.{e}"), false);
+                            if !t.unknown {
+                                for n in [attr, expr] {
+                                    self.p.tree[n].is_constant = true;
+                                    self.p.tree[n].reduced_value = Variant::Int(v);
+                                }
+                                self.enum_refs.insert(expr);
+                            }
+                            return t;
+                        }
+                        if info.enums.contains(name) {
+                            return self.engine_enum_type(&format!("{type_name}.{name}"), true);
+                        }
                     }
                     return DataType::unknown();
                 }
@@ -5732,6 +5941,7 @@ impl<'a> Analyzer<'a> {
         base: Option<NodeId>,
         index: Option<NodeId>,
         is_attribute: bool,
+        can_be_pseudo_type: bool,
     ) {
         if let Some(b) = base {
             self.reduce_expression_ex(b, false, true);
@@ -5743,6 +5953,16 @@ impl<'a> Analyzer<'a> {
                 self.count_member_usage(&name);
                 if let Some(b) = base {
                     result = self.reduce_attribute(expr, b, attr, &name);
+                    if result.is_pseudo_type && !can_be_pseudo_type && !result.unknown {
+                        let base_type = Self::type_from_metatype(&self.dt(b));
+                        self.push_error(
+                            format!(
+                                "Type \"{name}\" in base \"{base_type}\" cannot be used on its own."
+                            ),
+                            attr,
+                        );
+                        result.kind = TypeKind::Variant;
+                    }
                 }
             }
         } else if let Some(i) = index {
@@ -5814,6 +6034,12 @@ impl<'a> Analyzer<'a> {
                 ..Default::default()
             };
         }
+        // Godot accepts enum values where integers are expected as indices.
+        let it = if it.kind == TypeKind::Enum && !it.is_meta_type {
+            DataType::builtin(VariantType::Int, it.type_source)
+        } else {
+            it
+        };
         let index_known = !it.unknown && Self::checkable(&it) && !it.is_variant();
         if bt.kind == TypeKind::Builtin && index_known {
             let ib = it.builtin_type;
