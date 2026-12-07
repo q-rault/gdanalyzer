@@ -202,6 +202,10 @@ pub struct Analyzer<'a> {
     /// Members resolved from a lambda's body, which Godot resolves after
     /// the member holding the lambda: no cyclic reference through it.
     from_lambda_body: bool,
+    /// How many lambda bodies are being resolved.
+    lambda_body_depth: usize,
+    /// The enum values whose custom value is being reduced.
+    resolving_enum_values: HashSet<(NodeId, i32)>,
     /// The enum whose values are being resolved (`current_enum`).
     current_enum: Option<NodeId>,
     /// The index of the value `resolve_enum` is resolving.
@@ -477,6 +481,8 @@ impl<'a> Analyzer<'a> {
             inferred_returns: HashMap::new(),
             member_source: None,
             from_lambda_body: false,
+            lambda_body_depth: 0,
+            resolving_enum_values: HashSet::new(),
             current_enum: None,
             current_enum_index: 0,
             enum_refs: HashSet::new(),
@@ -987,19 +993,46 @@ impl<'a> Analyzer<'a> {
     fn member_hit(&mut self, c: &ClassRef, m: &Member) -> Hit {
         let local = c.script.is_none();
         let parent_enum = m.enum_value.as_ref().and_then(|v| v.parent_enum);
+        let mut enum_cycle = false;
         if local {
             match m.kind {
                 MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
                 MemberKind::Function => self.resolve_function_signature(m.node),
                 MemberKind::Class => self.resolve_class_inheritance(m.node),
-                MemberKind::Enum => self.resolve_enum(m.node),
+                MemberKind::Enum => {
+                    enum_cycle = self.function_cycle(m.node, &m.name, self.member_source);
+                    self.resolve_enum(m.node);
+                }
                 MemberKind::EnumValue => {
                     if let Some(e) = parent_enum {
+                        let index = m.enum_value.as_ref().map_or(-1, |v| v.index);
+                        enum_cycle = self.resolving_enum_values.contains(&(e, index))
+                            && self.function_cycle(e, &m.name, self.member_source);
                         self.resolve_enum(e);
                     }
                 }
                 _ => {}
             }
+        }
+        if enum_cycle {
+            // A named enum has no type yet; an unnamed enum's value is
+            // a constant of a type the port leaves unknown.
+            let datatype = if m.kind == MemberKind::Enum {
+                DataType {
+                    kind: TypeKind::Resolving,
+                    ..Default::default()
+                }
+            } else {
+                DataType::unknown()
+            };
+            return Hit {
+                kind: HitKind::Member(m.kind),
+                datatype,
+                value: None,
+                is_static: true,
+                local_node: Some(m.node),
+                script_value: None,
+            };
         }
         let tree = self.tree_of(c);
         let node = &tree[m.node];
@@ -1724,7 +1757,11 @@ impl<'a> Analyzer<'a> {
             self.current_enum_index = j;
             let value = match element.custom_value {
                 Some(cv) => {
+                    self.resolving_enum_values
+                        .insert((enum_node, element.index));
                     self.reduce_expression(cv, false);
+                    self.resolving_enum_values
+                        .remove(&(enum_node, element.index));
                     let t = self.dt(cv);
                     if !self.node(cv).is_constant {
                         if !t.unknown && !self.enum_refs.contains(&cv) {
@@ -1840,8 +1877,7 @@ impl<'a> Analyzer<'a> {
 
     /// Whether the code being analyzed is a lambda's body.
     fn in_lambda_body(&self) -> bool {
-        self.current_function
-            .is_some_and(|f| self.p.tree.function(f).source_lambda.is_some())
+        self.lambda_body_depth > 0
     }
 
     /// `check_class_member_name_conflict`, for the members that are not
@@ -3354,11 +3390,28 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// A function whose signature is being resolved (or an enum), reached
+    /// again: a cyclic reference, reported at `source` as Godot does.
+    fn function_cycle(&mut self, f: NodeId, name: &str, source: impl Into<Option<NodeId>>) -> bool {
+        let Some(source) = source.into() else {
+            return false;
+        };
+        if !self.resolving.contains(&f) || self.from_lambda_body || self.in_lambda_body() {
+            return false;
+        }
+        self.push_error(
+            format!("Could not resolve member \"{name}\": Cyclic reference."),
+            source,
+        );
+        true
+    }
+
     fn resolve_function_signature(&mut self, f: NodeId) {
         if self.p.tree.function(f).resolved_signature {
             return;
         }
         self.p.tree.function_mut(f).resolved_signature = true;
+        self.resolving.insert(f);
         // Resolved on first use too: in its own class's scope.
         let owner = self.owner_class.get(&f).copied();
         let new_class = owner.or(self.current_class);
@@ -3447,6 +3500,7 @@ impl<'a> Analyzer<'a> {
         if !is_lambda && !is_constructor && !self.p.has_syntax_errors && !fd.broken_signature {
             self.check_parent_signature(f, &fd, &function_name);
         }
+        self.resolving.remove(&f);
         self.current_function = prev_function;
         self.current_class = prev_class;
         self.static_context = prev_static;
@@ -3489,7 +3543,10 @@ impl<'a> Analyzer<'a> {
                 _ => return,
             }
         };
-        if parent.ret.unknown || parent.params.iter().any(|p| p.unknown) {
+        if parent.ret.unknown
+            || parent.ret.is_resolving()
+            || parent.params.iter().any(|p| p.unknown)
+        {
             return;
         }
         let mut valid = fd.is_static == parent.is_static;
@@ -3643,7 +3700,10 @@ impl<'a> Analyzer<'a> {
         let prev_function = self.current_function.replace(f);
         let prev_static =
             std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
+        let is_lambda = self.p.tree.function(f).source_lambda.is_some();
+        self.lambda_body_depth += is_lambda as usize;
         self.resolve_suite(body);
+        self.lambda_body_depth -= is_lambda as usize;
         let t = self.dt(f);
         if !t.unknown && !t.is_hard_type() && self.p.tree.function(f).source_lambda.is_none() {
             // The type of the body, for calls to this function from here on.
@@ -5494,7 +5554,9 @@ impl<'a> Analyzer<'a> {
                         );
                         return SigLookup::Error;
                     }
+                    let mut in_cycle = false;
                     if c.script.is_none() {
+                        in_cycle = self.function_cycle(m.node, function_name, call);
                         self.resolve_function_signature(m.node);
                     }
                     let tree = self.tree_of(&c);
@@ -5521,7 +5583,13 @@ impl<'a> Analyzer<'a> {
                     } else {
                         tree[m.node].datatype.clone()
                     };
-                    if !ret.is_set() && !ret.unknown {
+                    if in_cycle {
+                        // The call has no type (`resolve_class_member`).
+                        ret = DataType {
+                            kind: TypeKind::Resolving,
+                            ..Default::default()
+                        };
+                    } else if !ret.is_set() && !ret.unknown {
                         ret = DataType::unknown();
                     }
                     ret.is_meta_type = false;
