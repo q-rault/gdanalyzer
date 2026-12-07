@@ -2913,6 +2913,10 @@ impl<'a> Analyzer<'a> {
         let new_class = owner.or(self.current_class);
         let prev_class = std::mem::replace(&mut self.current_class, new_class);
         let prev_function = self.current_function.replace(f);
+        if self.p.tree.function(f).source_lambda.is_some() {
+            // A lambda is static when its context is.
+            self.p.tree.function_mut(f).is_static = self.static_context;
+        }
         let prev_static =
             std::mem::replace(&mut self.static_context, self.p.tree.function(f).is_static);
         let fd = self.p.tree.function(f).clone();
@@ -5302,7 +5306,20 @@ impl<'a> Analyzer<'a> {
         let sig =
             match self.get_function_signature(expr, is_constructor, &base_type, &function_name) {
                 SigLookup::Found(sig) => *sig,
-                SigLookup::Unknown | SigLookup::Error => {
+                SigLookup::Unknown => {
+                    return self.set_dt(expr, DataType::unknown());
+                }
+                SigLookup::Error => {
+                    // Godot then looks for the name as something else.
+                    self.function_not_found(
+                        expr,
+                        callee,
+                        &function_name,
+                        &base_type,
+                        is_self,
+                        is_super,
+                        callee_is_identifier,
+                    );
                     return self.set_dt(expr, DataType::unknown());
                 }
                 SigLookup::NotFound => {
