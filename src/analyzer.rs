@@ -1457,12 +1457,364 @@ impl<'a> Analyzer<'a> {
         } else {
             self.resolve_assignable(node, "variable");
             self.is_shadowing(identifier, "variable", false);
+            if owner.is_some() {
+                self.apply_variable_annotations(node);
+            }
         }
         self.static_context = prev_static;
         self.current_class = prev_class;
         self.current_function = prev_function;
         self.resolving.remove(&node);
         self.resolved.insert(node);
+    }
+
+    /// The annotations of a class variable, as `resolve_class_member` applies
+    /// them once the variable is resolved: `resolve_annotation`, then the
+    /// parser's `onready_annotation`, `export_annotations`,
+    /// `export_storage_annotation`, `export_custom_annotation` and
+    /// `export_tool_button_annotation`; then the `ONREADY_WITH_EXPORT` and
+    /// `GET_NODE_DEFAULT_WITHOUT_ONREADY` warnings.
+    fn apply_variable_annotations(&mut self, var: NodeId) {
+        let Some(class) = self.current_class else {
+            return;
+        };
+        // Recovery from a syntax error may attach an annotation, or a stray
+        // `static`, to the wrong variable.
+        if self.p.has_syntax_errors {
+            return;
+        }
+        for ann in self.node(var).annotations.clone() {
+            let Kind::Annotation { name, arguments } = self.node(ann).kind.clone() else {
+                continue;
+            };
+            if name == "@warning_ignore" || !name.starts_with("@export") && name != "@onready" {
+                continue;
+            }
+            if !self.resolve_annotation(&name, &arguments) {
+                continue;
+            }
+            self.apply_variable_annotation(&name, ann, &arguments, var, class);
+        }
+
+        let Kind::Variable {
+            exported,
+            onready,
+            is_static,
+            ..
+        } = self.node(var).kind
+        else {
+            return;
+        };
+        if exported && onready {
+            self.warn(var, "ONREADY_WITH_EXPORT", vec![]);
+        }
+        let Some(mut expr) = self.assignable(var).and_then(|a| a.initializer) else {
+            return;
+        };
+        if is_static || onready {
+            return;
+        }
+        if let Kind::Cast {
+            operand: Some(operand),
+            ..
+        } = self.node(expr).kind
+        {
+            expr = operand;
+        }
+        let syntax = match &self.node(expr).kind {
+            Kind::GetNode { use_dollar, .. } => Some(if *use_dollar { "$" } else { "%" }),
+            Kind::Call {
+                callee: Some(callee),
+                function_name,
+                ..
+            } if function_name == "get_node" => match &self.node(*callee).kind {
+                Kind::Identifier { .. } => Some("get_node()"),
+                Kind::Subscript {
+                    base: Some(base),
+                    is_attribute: true,
+                    ..
+                } if matches!(self.node(*base).kind, Kind::SelfNode { .. }) => Some("get_node()"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(syntax) = syntax {
+            self.warn(var, "GET_NODE_DEFAULT_WITHOUT_ONREADY", vec![syntax.into()]);
+        }
+    }
+
+    /// `resolve_annotation`, for the constant check only: an argument is
+    /// reported as not constant only when it is a variable, the one case
+    /// the port is sure of. Returns whether the annotation can be applied.
+    fn resolve_annotation(&mut self, name: &str, arguments: &[NodeId]) -> bool {
+        for (i, &arg) in arguments.iter().enumerate() {
+            self.reduce_expression(arg, false);
+            if self.node(arg).is_constant {
+                continue;
+            }
+            let is_variable = match self.node(arg).kind.clone() {
+                Kind::Identifier {
+                    source:
+                        IdentifierSource::MemberVariable
+                        | IdentifierSource::LocalVariable
+                        | IdentifierSource::FunctionParameter
+                        | IdentifierSource::StaticVariable,
+                    ..
+                } => true,
+                // Members are found at analysis, not at lowering.
+                Kind::Identifier {
+                    name: id_name,
+                    source: IdentifierSource::Undefined,
+                    ..
+                } => {
+                    let base = self.current_class_instance_type();
+                    match self.lookup_in_class(&base, &id_name, false) {
+                        Lookup::Found(hit) => matches!(
+                            hit.kind,
+                            HitKind::Member(MemberKind::Variable) | HitKind::NativeProperty
+                        ),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if is_variable {
+                self.push_error(
+                    format!(
+                        "Argument {} of annotation \"{name}\" isn't a constant expression.",
+                        i + 1
+                    ),
+                    arg,
+                );
+            }
+            // Not reduced by the port: the annotation is not checked.
+            return false;
+        }
+        true
+    }
+
+    fn apply_variable_annotation(
+        &mut self,
+        name: &str,
+        ann: NodeId,
+        arguments: &[NodeId],
+        var: NodeId,
+        class: NodeId,
+    ) {
+        let Kind::Variable {
+            exported,
+            onready,
+            is_static,
+            ..
+        } = self.node(var).kind
+        else {
+            return;
+        };
+        let class_native = {
+            let dt = &self.node(class).datatype;
+            (!dt.unknown && !dt.native_type.is_empty()).then(|| dt.native_type.clone())
+        };
+        let var_type = self.node(var).datatype.clone();
+        let set_flag = |this: &mut Self, export: bool| {
+            if let Kind::Variable {
+                exported, onready, ..
+            } = &mut this.p.tree[var].kind
+            {
+                if export {
+                    *exported = true;
+                } else {
+                    *onready = true;
+                }
+            }
+        };
+
+        if name == "@onready" {
+            if let Some(native) = &class_native
+                && !self.e.is_parent_class(native, "Node")
+            {
+                self.push_error(
+                    "\"@onready\" can only be used in classes that inherit \"Node\".",
+                    ann,
+                );
+                return;
+            }
+            if is_static {
+                self.push_error(
+                    "\"@onready\" annotation cannot be applied to a static variable.",
+                    ann,
+                );
+                return;
+            }
+            if onready {
+                self.push_error(
+                    "\"@onready\" annotation can only be used once per variable.",
+                    ann,
+                );
+                return;
+            }
+            set_flag(self, false);
+            return;
+        }
+
+        if name == "@export_tool_button" && !self.p.is_tool {
+            self.push_error(
+                "Tool buttons can only be used in tool scripts (add \"@tool\" to the top of the script).",
+                ann,
+            );
+            return;
+        }
+        if is_static {
+            self.push_error(
+                format!("Annotation \"{name}\" cannot be applied to a static variable."),
+                ann,
+            );
+            return;
+        }
+        if exported {
+            self.push_error(
+                format!(
+                    "Annotation \"{name}\" cannot be used with another \"@export\" annotation."
+                ),
+                ann,
+            );
+            return;
+        }
+        if name == "@export_tool_button" {
+            if !var_type.unknown
+                && !var_type.is_variant()
+                && var_type.is_hard_type()
+                && (var_type.kind != TypeKind::Builtin
+                    || var_type.builtin_type != VariantType::Callable)
+            {
+                self.push_error(
+                    format!("\"@export_tool_button\" annotation requires a variable of type \"Callable\", but type \"{var_type}\" was given instead."),
+                    ann,
+                );
+                return;
+            }
+            set_flag(self, true);
+            return;
+        }
+        set_flag(self, true);
+        if matches!(name, "@export_storage" | "@export_custom") {
+            return;
+        }
+        let Some(t_type) = export_annotation_type(name) else {
+            return;
+        };
+        // Argument checks (`@export_flags`, `@export_node_path`...) are
+        // not ported.
+        let _ = arguments;
+
+        // The type checks, on the variable's type (or its initializer's,
+        // for a Variant), the element type for arrays.
+        let mut export_type = var_type.clone();
+        if export_type.is_variant()
+            && !export_type.unknown
+            && let Some(init) = self.assignable(var).and_then(|a| a.initializer)
+        {
+            let init_type = self.node(init).datatype.clone();
+            if init_type.is_set() {
+                export_type = init_type;
+                export_type.type_source = TypeSource::Inferred;
+            }
+        }
+        if export_type.unknown {
+            return;
+        }
+        let mut is_dict = false;
+        if export_type.kind == TypeKind::Builtin
+            && export_type.builtin_type == VariantType::Array
+            && export_type.has_container_element_type(0)
+        {
+            export_type = export_type.get_container_element_type_or_variant(0);
+        } else if export_type.kind == TypeKind::Builtin
+            && let Some(element) = packed_element_type(export_type.builtin_type)
+        {
+            let source = var_type.type_source;
+            export_type = DataType::builtin(element, source);
+        } else if export_type.kind == TypeKind::Builtin
+            && export_type.builtin_type == VariantType::Dictionary
+            && !export_type.container_element_types.is_empty()
+        {
+            is_dict = true;
+            export_type = export_type.get_container_element_type_or_variant(0);
+        }
+        if export_type.unknown {
+            return;
+        }
+
+        let annotation_error = |expected: &[VariantType]| {
+            format!(
+                "\"{name}\" annotation requires a variable of type {}, but type \"{var_type}\" was given instead.",
+                expected_export_types(expected)
+            )
+        };
+        match name {
+            "@export_multiline" => {
+                if export_type.kind != TypeKind::Builtin
+                    || !matches!(
+                        export_type.builtin_type,
+                        VariantType::String | VariantType::Dictionary
+                    )
+                {
+                    let msg = annotation_error(&[VariantType::String, VariantType::Dictionary]);
+                    self.push_error(msg, ann);
+                }
+            }
+            "@export" => {
+                // Only the node export check is ported here.
+                let is_object = matches!(
+                    export_type.kind,
+                    TypeKind::Native | TypeKind::Script | TypeKind::Class
+                );
+                if !is_dict
+                    && is_object
+                    && !export_type.native_type.is_empty()
+                    && !self.e.is_parent_class(&export_type.native_type, "Resource")
+                    && self.e.is_parent_class(&export_type.native_type, "Node")
+                {
+                    let base = self.p.tree.class(class).base_type.clone();
+                    if !base.unknown
+                        && !base.native_type.is_empty()
+                        && !self.e.is_parent_class(&base.native_type, "Node")
+                    {
+                        self.push_error(
+                            format!("Node export is only supported in Node-derived classes, but the current class inherits \"{base}\"."),
+                            ann,
+                        );
+                    }
+                }
+            }
+            "@export_enum" => {
+                let enum_type = if export_type.kind == TypeKind::Builtin
+                    && export_type.builtin_type == VariantType::String
+                {
+                    VariantType::String
+                } else {
+                    VariantType::Int
+                };
+                if !export_type.is_variant()
+                    && (export_type.kind != TypeKind::Builtin
+                        || export_type.builtin_type != enum_type)
+                {
+                    let msg = annotation_error(&[VariantType::Int, VariantType::String]);
+                    self.push_error(msg, ann);
+                }
+            }
+            _ => {
+                if !export_type.is_variant()
+                    && (export_type.kind != TypeKind::Builtin || export_type.builtin_type != t_type)
+                    && !(t_type == VariantType::Float
+                        && export_type.builtin_type == VariantType::Int)
+                    && !(t_type == VariantType::Int
+                        && export_type.builtin_type == VariantType::Float)
+                {
+                    let msg = annotation_error(&[t_type]);
+                    self.push_error(msg, ann);
+                }
+            }
+        }
     }
 
     // ---- types ----
@@ -4744,5 +5096,76 @@ impl<'a> Analyzer<'a> {
             _ => return variant,
         };
         DataType::builtin(element, source)
+    }
+}
+
+/// The variable type an `@export_*` annotation checks (`t_type` in
+/// `register_annotation`); `Nil` for `@export` and `@export_enum`, which
+/// check it themselves. `None` for the annotations that don't check it.
+fn export_annotation_type(name: &str) -> Option<VariantType> {
+    Some(match name {
+        "@export" | "@export_enum" => VariantType::Nil,
+        "@export_file"
+        | "@export_file_path"
+        | "@export_dir"
+        | "@export_global_file"
+        | "@export_global_dir"
+        | "@export_multiline"
+        | "@export_placeholder" => VariantType::String,
+        "@export_range" | "@export_exp_easing" => VariantType::Float,
+        "@export_color_no_alpha" => VariantType::Color,
+        "@export_node_path" => VariantType::NodePath,
+        "@export_flags"
+        | "@export_flags_2d_render"
+        | "@export_flags_2d_physics"
+        | "@export_flags_2d_navigation"
+        | "@export_flags_3d_render"
+        | "@export_flags_3d_physics"
+        | "@export_flags_3d_navigation"
+        | "@export_flags_avoidance" => VariantType::Int,
+        _ => return None,
+    })
+}
+
+/// The element type of a packed array (`DataType::get_typed_container_type`).
+fn packed_element_type(t: VariantType) -> Option<VariantType> {
+    Some(match t {
+        VariantType::PackedByteArray
+        | VariantType::PackedInt32Array
+        | VariantType::PackedInt64Array => VariantType::Int,
+        VariantType::PackedFloat32Array | VariantType::PackedFloat64Array => VariantType::Float,
+        VariantType::PackedStringArray => VariantType::String,
+        VariantType::PackedVector2Array => VariantType::Vector2,
+        VariantType::PackedVector3Array => VariantType::Vector3,
+        VariantType::PackedColorArray => VariantType::Color,
+        VariantType::PackedVector4Array => VariantType::Vector4,
+        _ => return None,
+    })
+}
+
+/// The list of types in `_get_annotation_error_string`.
+fn expected_export_types(expected: &[VariantType]) -> String {
+    let mut types: Vec<String> = Vec::new();
+    for &t in expected {
+        types.push(t.name().to_string());
+        types.push(format!("Array[{}]", t.name()));
+        let packed: &[&str] = match t {
+            VariantType::Int => &["PackedByteArray", "PackedInt32Array", "PackedInt64Array"],
+            VariantType::Float => &["PackedFloat32Array", "PackedFloat64Array"],
+            VariantType::String => &["PackedStringArray"],
+            VariantType::Vector2 => &["PackedVector2Array"],
+            VariantType::Vector3 => &["PackedVector3Array"],
+            VariantType::Color => &["PackedColorArray"],
+            VariantType::Vector4 => &["PackedVector4Array"],
+            _ => &[],
+        };
+        types.extend(packed.iter().map(|s| s.to_string()));
+    }
+    let q: Vec<String> = types.iter().map(|t| format!("\"{t}\"")).collect();
+    match q.len() {
+        0 => String::new(),
+        1 => q[0].clone(),
+        2 => format!("{} or {}", q[0], q[1]),
+        n => format!("{}, or {}", q[..n - 1].join(", "), q[n - 1]),
     }
 }

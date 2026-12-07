@@ -102,6 +102,7 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
     l.program();
     l.reached(TextSize::from(source.len() as u32));
     let cursors = std::mem::take(&mut l.cursors);
+    p.has_syntax_errors = !syntax_errors.is_empty();
     merge_errors(&mut p, syntax_errors, cursors);
     p
 }

@@ -118,7 +118,10 @@ pub struct ParsedScript {
     pub warning_ignored_lines: std::collections::HashMap<String, std::collections::HashSet<i32>>,
     warning_ignore_start_lines: std::collections::HashMap<String, i32>,
     has_icon: bool,
-    is_tool: bool,
+    pub(crate) is_tool: bool,
+    /// Whether gdsyntax found syntax errors: the tree is then recovered,
+    /// and checks that recovery may have misled stay silent.
+    pub(crate) has_syntax_errors: bool,
     pub head: Option<NodeId>,
     pub script_path: String,
 }
@@ -134,6 +137,7 @@ impl ParsedScript {
             warning_ignore_start_lines: Default::default(),
             has_icon: false,
             is_tool: false,
+            has_syntax_errors: false,
             head: None,
             script_path: script_path.to_string(),
         }
