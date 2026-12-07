@@ -160,6 +160,9 @@ pub struct Analyzer<'a> {
     resolving: HashSet<NodeId>,
     resolved: HashSet<NodeId>,
     owner_class: HashMap<NodeId, NodeId>,
+    /// Constant expressions whose value the port doesn't hold, only the
+    /// type (`Color.RED`): constant for checks, never folded.
+    opaque_constants: HashSet<NodeId>,
     /// The enum whose values are being resolved (`current_enum`).
     current_enum: Option<NodeId>,
     /// The index of the value `resolve_enum` is resolving.
@@ -430,6 +433,7 @@ impl<'a> Analyzer<'a> {
             resolving: HashSet::new(),
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
+            opaque_constants: HashSet::new(),
             current_enum: None,
             current_enum_index: 0,
             enum_refs: HashSet::new(),
@@ -1728,32 +1732,7 @@ impl<'a> Analyzer<'a> {
             if self.node(arg).is_constant {
                 continue;
             }
-            let is_variable = match self.node(arg).kind.clone() {
-                Kind::Identifier {
-                    source:
-                        IdentifierSource::MemberVariable
-                        | IdentifierSource::LocalVariable
-                        | IdentifierSource::FunctionParameter
-                        | IdentifierSource::StaticVariable,
-                    ..
-                } => true,
-                // Members are found at analysis, not at lowering.
-                Kind::Identifier {
-                    name: id_name,
-                    source: IdentifierSource::Undefined,
-                    ..
-                } => {
-                    let base = self.current_class_instance_type();
-                    match self.lookup_in_class(&base, &id_name, false) {
-                        Lookup::Found(hit) => matches!(
-                            hit.kind,
-                            HitKind::Member(MemberKind::Variable) | HitKind::NativeProperty
-                        ),
-                        _ => false,
-                    }
-                }
-                _ => false,
-            };
+            let is_variable = self.surely_not_constant(arg);
             if is_variable {
                 self.push_error(
                     format!(
@@ -1767,6 +1746,51 @@ impl<'a> Analyzer<'a> {
             return false;
         }
         true
+    }
+
+    /// Whether an expression the port didn't reduce is surely not constant:
+    /// it reads a variable, a parameter or an iterator. Other expressions
+    /// (calls, built-in constants) may be constant in Godot.
+    fn surely_not_constant(&mut self, expr: NodeId) -> bool {
+        let children: Vec<NodeId> = match self.node(expr).kind.clone() {
+            Kind::Identifier {
+                source:
+                    IdentifierSource::MemberVariable
+                    | IdentifierSource::LocalVariable
+                    | IdentifierSource::FunctionParameter
+                    | IdentifierSource::LocalIterator
+                    | IdentifierSource::LocalBind
+                    | IdentifierSource::StaticVariable,
+                ..
+            } => return true,
+            // Members are found at analysis, not at lowering.
+            Kind::Identifier {
+                name,
+                source: IdentifierSource::Undefined,
+                ..
+            } => {
+                let base = self.current_class_instance_type();
+                return match self.lookup_in_class(&base, &name, false) {
+                    Lookup::Found(hit) => matches!(
+                        hit.kind,
+                        HitKind::Member(MemberKind::Variable) | HitKind::NativeProperty
+                    ),
+                    _ => false,
+                };
+            }
+            Kind::BinaryOp { left, right, .. } => [left, right].into_iter().flatten().collect(),
+            Kind::UnaryOp { operand, .. } => operand.into_iter().collect(),
+            Kind::TernaryOp {
+                condition,
+                true_expr,
+                false_expr,
+            } => [condition, true_expr, false_expr]
+                .into_iter()
+                .flatten()
+                .collect(),
+            _ => return false,
+        };
+        children.into_iter().any(|c| self.surely_not_constant(c))
     }
 
     fn apply_variable_annotation(
@@ -2492,7 +2516,15 @@ impl<'a> Analyzer<'a> {
                 t.unknown = true;
                 self.set_dt(init, t);
             }
-            if has_specified && self.node(init).is_constant && Self::checkable(&specified) {
+            let init_constant =
+                self.node(init).is_constant || self.opaque_constants.contains(&init);
+            if is_constant && !init_constant && self.surely_not_constant(init) {
+                self.push_error(
+                    format!("Assigned value for {kind} \"{name}\" isn't a constant expression."),
+                    init,
+                );
+            }
+            if has_specified && init_constant && Self::checkable(&specified) {
                 self.update_const_expression_builtin_type(init, &specified, "assign");
             }
             let init_type = self.dt(init);
@@ -2606,6 +2638,9 @@ impl<'a> Analyzer<'a> {
                 ),
                 expr,
             );
+            return;
+        }
+        if self.opaque_constants.contains(&expr) {
             return;
         }
         let value = self.node(expr).reduced_value.clone();
@@ -3541,7 +3576,25 @@ impl<'a> Analyzer<'a> {
                 let t = self.current_class_instance_type();
                 self.set_dt(expr, t);
             }
-            Kind::GetNode { .. } => self.set_dt(expr, DataType::unknown()),
+            Kind::GetNode { use_dollar, .. } => {
+                // `reduce_get_node`'s errors; the type stays unknown.
+                let c = if use_dollar { '$' } else { '%' };
+                let base = self
+                    .current_class
+                    .map(|class| self.p.tree.class(class).base_type.clone());
+                if let Some(base) = base
+                    && !base.unknown
+                    && !base.native_type.is_empty()
+                    && !self.p.has_syntax_errors
+                {
+                    if !self.e.is_parent_class(&base.native_type, "Node") {
+                        self.push_error(format!("Cannot use shorthand \"get_node()\" notation (\"{c}\") on a class that isn't a node."), expr);
+                    } else if self.static_context {
+                        self.push_error(format!("Cannot use shorthand \"get_node()\" notation (\"{c}\") in a static function."), expr);
+                    }
+                }
+                self.set_dt(expr, DataType::unknown())
+            }
             _ => self.set_dt(expr, DataType::unknown()),
         }
     }
@@ -3681,9 +3734,13 @@ impl<'a> Analyzer<'a> {
             return;
         }
 
-        if VariantType::from_name(&name).is_some() {
+        if let Some(builtin) = VariantType::from_name(&name) {
             if can_be_builtin {
-                self.set_dt(id, DataType::unknown());
+                // `make_builtin_meta_type`.
+                let mut t = DataType::builtin(builtin, TypeSource::AnnotatedExplicit);
+                t.is_meta_type = true;
+                t.is_constant = true;
+                self.set_dt(id, t);
             } else {
                 self.push_error("Builtin type cannot be used as a name on its own.", id);
                 self.set_dt(id, DataType::unknown());
@@ -5186,7 +5243,21 @@ impl<'a> Analyzer<'a> {
         match bt.kind {
             TypeKind::Builtin => {
                 if bt.is_meta_type {
-                    return DataType::unknown(); // Built-in constants and enums: not ported.
+                    // A built-in type's constant: its type is known, not its
+                    // value (`Color.RED`). Enums: not ported.
+                    if let Some(t) = self
+                        .e
+                        .builtins
+                        .get(bt.builtin_type.name())
+                        .and_then(|b| b.constants.get(name))
+                        .and_then(|t| VariantType::from_name(t))
+                    {
+                        self.opaque_constants.insert(expr);
+                        let mut t = DataType::builtin(t, TypeSource::AnnotatedExplicit);
+                        t.is_constant = true;
+                        return t;
+                    }
+                    return DataType::unknown();
                 }
                 match bt.builtin_type {
                     VariantType::Nil => {
