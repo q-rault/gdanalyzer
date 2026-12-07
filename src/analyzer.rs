@@ -634,6 +634,19 @@ impl<'a> Analyzer<'a> {
                 c.extends_path.clone(),
             )
         };
+        if let Some(identifier) = self.p.tree.class(class).identifier {
+            if VariantType::from_name(&class_name).is_some_and(|t| t != VariantType::Nil) {
+                self.push_error(
+                    format!("Class \"{class_name}\" hides a built-in type."),
+                    identifier,
+                );
+            } else if self.e.class_exists(&class_name) {
+                self.push_error(
+                    format!("Class \"{class_name}\" hides a native class."),
+                    identifier,
+                );
+            }
+        }
         let mut class_type = DataType {
             kind: TypeKind::Class,
             is_constant: true,
@@ -1235,6 +1248,24 @@ impl<'a> Analyzer<'a> {
             }
         }
         for m in &members {
+            let origin = match m.kind {
+                MemberKind::Variable
+                | MemberKind::Constant
+                | MemberKind::Signal
+                | MemberKind::Enum => Some(m.node),
+                // An inner class's type is set when inheritance is resolved,
+                // before its member is: Godot's check never runs for it.
+                MemberKind::EnumValue => m
+                    .enum_value
+                    .as_ref()
+                    .and_then(|v| v.custom_value.or(v.parent_enum)),
+                _ => None,
+            };
+            if let Some(origin) = origin {
+                self.check_class_member_name_conflict(class, &m.name, origin);
+            }
+        }
+        for m in &members {
             match m.kind {
                 MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
                 MemberKind::Function => self.resolve_function_signature(m.node),
@@ -1466,6 +1497,77 @@ impl<'a> Analyzer<'a> {
         self.current_function = prev_function;
         self.resolving.remove(&node);
         self.resolved.insert(node);
+    }
+
+    /// `check_class_member_name_conflict`, for the members that are not
+    /// functions: a member of a base script, then of the native base, a
+    /// native class or a built-in type of the same name.
+    fn check_class_member_name_conflict(&mut self, class: NodeId, name: &str, origin: NodeId) {
+        if self.p.has_syntax_errors {
+            return;
+        }
+        let mut base = self.p.tree.class(class).base_type.clone();
+        while base.kind == TypeKind::Class {
+            if base.unknown {
+                return;
+            }
+            let Some(r) = self.class_ref(&base) else {
+                return;
+            };
+            let data = self.class_data_of(&r);
+            if let Some(m) = data.get_member(name)
+                && matches!(
+                    m.kind,
+                    MemberKind::Variable
+                        | MemberKind::Constant
+                        | MemberKind::Enum
+                        | MemberKind::EnumValue
+                        | MemberKind::Class
+                        | MemberKind::Signal
+                        | MemberKind::Function
+                )
+            {
+                let parent = match data.identifier {
+                    Some(i) => self.tree_of(&r).name_of(i).to_string(),
+                    None => data.fqcn.clone(),
+                };
+                self.push_error(
+                    format!("The member \"{name}\" already exists in parent class {parent}."),
+                    origin,
+                );
+                return;
+            }
+            base = data.base_type.clone();
+        }
+        if base.unknown || base.kind != TypeKind::Native || base.native_type.is_empty() {
+            return;
+        }
+        let native = base.native_type.clone();
+        let in_native = name == "script"
+            || self
+                .native_has(native.clone(), |i| {
+                    i.signals.contains(name)
+                        || i.properties.contains_key(name)
+                        || i.constants.contains_key(name)
+                        || i.enum_values.contains(name)
+                })
+                .is_some();
+        if in_native {
+            self.push_error(
+                format!("Member \"{name}\" redefined (original in native class '{native}')"),
+                origin,
+            );
+        } else if self.e.class_exists(name) {
+            self.push_error(
+                format!("The member \"{name}\" shadows a native class."),
+                origin,
+            );
+        } else if VariantType::from_name(name).is_some_and(|t| t != VariantType::Nil) {
+            self.push_error(
+                format!("The member \"{name}\" cannot have the same name as a builtin type."),
+                origin,
+            );
+        }
     }
 
     /// The annotations of a class variable, as `resolve_class_member` applies
@@ -2654,6 +2756,25 @@ impl<'a> Analyzer<'a> {
             }
             self.is_shadowing(a.identifier, "function parameter", true);
         }
+        if let Some(rest) = fd.rest_parameter
+            && let Some(spec) = self.assignable(rest).and_then(|a| a.datatype_specifier)
+        {
+            let t = self.dt(rest);
+            if t.unknown {
+            } else if t.kind != TypeKind::Builtin || t.builtin_type != VariantType::Array {
+                self.push_error(
+                    format!("The rest parameter type must be \"Array\", but \"{t}\" is specified."),
+                    spec,
+                );
+            } else if t.has_container_element_type(0)
+                && !t.get_container_element_type_or_variant(0).is_variant()
+            {
+                self.push_error(
+                    "Typed arrays are currently not supported for the rest parameter.",
+                    spec,
+                );
+            }
+        }
         let is_lambda = fd.source_lambda.is_some();
         let function_name = fd.identifier.map(|i| self.name(i)).unwrap_or_default();
         let ret = if !is_lambda && (function_name == "_init" || function_name == "_static_init") {
@@ -2687,9 +2808,175 @@ impl<'a> Analyzer<'a> {
             }
         };
         self.set_dt(f, ret);
+        let is_constructor = function_name == "_init" || function_name == "_static_init";
+        if !is_lambda && !is_constructor && !self.p.has_syntax_errors && !fd.broken_signature {
+            self.check_parent_signature(f, &fd, &function_name);
+        }
         self.current_function = prev_function;
         self.current_class = prev_class;
         self.static_context = prev_static;
+    }
+
+    /// The part of `resolve_function_signature` that checks a method
+    /// against the one it overrides, which gives an untyped method its
+    /// return type; then `NATIVE_METHOD_OVERRIDE`.
+    fn check_parent_signature(&mut self, f: NodeId, fd: &FunctionData, name: &str) {
+        let Some(class) = self.current_class else {
+            return;
+        };
+        let mut base = self.p.tree.class(class).base_type.clone();
+        if base.unknown || !base.is_set() {
+            return;
+        }
+        base.is_meta_type = false;
+        let parent = if name == "_get_property_list"
+            && self.script_chain_function(&base, name) == Some(false)
+        {
+            // Object's virtual, left out of the extension API.
+            let mut ret = DataType::builtin(VariantType::Array, TypeSource::AnnotatedExplicit);
+            ret.set_container_element_type(
+                0,
+                DataType::builtin(VariantType::Dictionary, TypeSource::AnnotatedExplicit),
+            );
+            Sig {
+                ret,
+                params: vec![],
+                defaults: 0,
+                vararg: false,
+                is_static: false,
+                is_virtual: true,
+                is_abstract: false,
+                is_coroutine: false,
+            }
+        } else {
+            match self.get_function_signature(f, false, &base, name) {
+                SigLookup::Found(sig) => *sig,
+                _ => return,
+            }
+        };
+        if parent.ret.unknown || parent.params.iter().any(|p| p.unknown) {
+            return;
+        }
+        let mut valid = fd.is_static == parent.is_static;
+        if fd.return_type.is_none() {
+            let t = if name == "_get_property_list" && parent.is_virtual {
+                DataType::builtin(VariantType::Array, TypeSource::AnnotatedInferred)
+            } else {
+                parent.ret.clone()
+            };
+            self.set_dt(f, t);
+        } else {
+            let ret = self.dt(f);
+            if ret.unknown {
+                return;
+            }
+            if ret.is_variant() {
+                valid = valid && parent.ret.is_variant();
+            } else if ret.kind == TypeKind::Builtin && ret.builtin_type == VariantType::Nil {
+                if parent.ret.is_hard_type()
+                    && !(parent.ret.kind == TypeKind::Builtin
+                        && parent.ret.builtin_type == VariantType::Nil)
+                {
+                    valid = false;
+                }
+            } else {
+                valid = valid && self.is_type_compatible(&parent.ret, &ret, false);
+            }
+        }
+        let current_defaults = fd
+            .parameters
+            .iter()
+            .filter(
+                |&&p| matches!(&self.node(p).kind, Kind::Parameter(a) if a.initializer.is_some()),
+            )
+            .count();
+        let parent_min = parent.params.len() - parent.defaults.min(parent.params.len());
+        let parent_max = if parent.vararg {
+            usize::MAX
+        } else {
+            parent.params.len()
+        };
+        let current_min = fd.parameters.len() - current_defaults;
+        let current_max = if fd.rest_parameter.is_some() {
+            usize::MAX
+        } else {
+            fd.parameters.len()
+        };
+        valid = valid && current_min <= parent_min && parent_max <= current_max;
+        if valid {
+            for (i, parent_param) in parent.params.iter().enumerate() {
+                let Some(&param) = fd.parameters.get(i) else {
+                    break;
+                };
+                let current = self.node(param).datatype.clone();
+                if current.unknown {
+                    return;
+                }
+                if parent_param.is_variant() && parent_param.is_hard_type() {
+                    valid = valid && current.is_variant();
+                } else {
+                    valid = valid && self.is_type_compatible(&current, parent_param, false);
+                }
+            }
+        }
+        if !valid {
+            let mut signature = format!("{name}(");
+            for (j, p) in parent.params.iter().enumerate() {
+                if j > 0 {
+                    signature += ", ";
+                }
+                let t = p.to_string();
+                signature += if t == "null" { "Variant" } else { &t };
+                if j >= parent.params.len() - parent.defaults.min(parent.params.len()) {
+                    signature += " = <default>";
+                }
+            }
+            if parent.vararg {
+                if !parent.params.is_empty() {
+                    signature += ", ";
+                }
+                signature += "...";
+            }
+            let ret = parent.ret.to_string_strict();
+            signature += ") -> ";
+            signature += if ret == "null" { "void" } else { &ret };
+            self.push_error(
+                format!(
+                    "The function signature doesn't match the parent. Parent signature is \"{signature}\"."
+                ),
+                f,
+            );
+        }
+        // A native method that isn't virtual (it has a method bind).
+        if self.script_chain_function(&base, name) == Some(false)
+            && !parent.is_virtual
+            && let Some(owner) = self.native_has(base.native_type.clone(), |i| {
+                i.methods.get(name).is_some_and(|m| !m.flag)
+            })
+        {
+            self.warn(f, "NATIVE_METHOD_OVERRIDE", vec![name.to_string(), owner]);
+        }
+    }
+
+    /// Whether a script class of `base`'s chain has the function `name`;
+    /// `None` when the chain can't be followed.
+    fn script_chain_function(&self, base: &DataType, name: &str) -> Option<bool> {
+        let mut t = base.clone();
+        while t.kind == TypeKind::Class {
+            if t.unknown {
+                return None;
+            }
+            let c = self.class_ref(&t)?;
+            let data = self.class_data_of(&c);
+            if data.get_member(name).is_some() {
+                return Some(true);
+            }
+            t = data.base_type.clone();
+        }
+        if t.unknown {
+            return None;
+        }
+        Some(false)
     }
 
     fn resolve_function_body(&mut self, f: NodeId) {
