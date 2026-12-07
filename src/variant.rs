@@ -10,6 +10,8 @@ pub enum Variant {
     String(String),
     StringName(String),
     NodePath(String),
+    /// An untyped constant array.
+    Array(Vec<Variant>),
 }
 
 impl Variant {
@@ -23,6 +25,7 @@ impl Variant {
             Variant::String(_) => "String",
             Variant::StringName(_) => "StringName",
             Variant::NodePath(_) => "NodePath",
+            Variant::Array(_) => "Array",
         }
     }
 
@@ -43,6 +46,7 @@ impl Variant {
             Variant::Int(i) => *i != 0,
             Variant::Float(f) => *f != 0.0,
             Variant::String(s) | Variant::StringName(s) | Variant::NodePath(s) => !s.is_empty(),
+            Variant::Array(a) => !a.is_empty(),
         }
     }
 
@@ -54,6 +58,18 @@ impl Variant {
             Variant::Int(i) => i.to_string(),
             Variant::Float(f) => float_to_string(*f),
             Variant::String(s) | Variant::StringName(s) | Variant::NodePath(s) => s.clone(),
+            Variant::Array(a) => {
+                let items: Vec<String> = a
+                    .iter()
+                    .map(|v| match v {
+                        Variant::String(s) => format!("\"{s}\""),
+                        Variant::StringName(s) => format!("&\"{s}\""),
+                        Variant::NodePath(s) => format!("^\"{s}\""),
+                        _ => v.stringify(),
+                    })
+                    .collect();
+                format!("[{}]", items.join(", "))
+            }
         }
     }
 

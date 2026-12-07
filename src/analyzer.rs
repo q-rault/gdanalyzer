@@ -54,6 +54,27 @@ const GDSCRIPT_FUNCTIONS: &[(&str, &str)] = &[
     ("is_instance_of", "bool"),
 ];
 
+/// `Variant::is_type_shared`: values passed by reference.
+fn is_type_shared(t: VariantType) -> bool {
+    use VariantType::*;
+    matches!(
+        t,
+        Object
+            | Dictionary
+            | Array
+            | PackedByteArray
+            | PackedInt32Array
+            | PackedInt64Array
+            | PackedFloat32Array
+            | PackedFloat64Array
+            | PackedStringArray
+            | PackedVector2Array
+            | PackedVector3Array
+            | PackedColorArray
+            | PackedVector4Array
+    )
+}
+
 fn gdscript_function(name: &str) -> Option<&'static str> {
     GDSCRIPT_FUNCTIONS
         .iter()
@@ -235,6 +256,7 @@ fn variant_type_of(v: &Variant) -> VariantType {
         Variant::String(_) => VariantType::String,
         Variant::StringName(_) => VariantType::StringName,
         Variant::NodePath(_) => VariantType::NodePath,
+        Variant::Array(_) => VariantType::Array,
     }
 }
 
@@ -1129,8 +1151,21 @@ impl<'a> Analyzer<'a> {
             }
         }
         if base.kind == TypeKind::Class || base.kind == TypeKind::Native {
-            let native = if is_constructor { "_init" } else { name };
-            return self.lookup_native(&base.native_type, native);
+            if is_constructor && self.e.class_exists(&base.native_type) {
+                // A native constructor, as Godot finds it: a Callable.
+                return Lookup::Found(Box::new(Hit {
+                    kind: HitKind::NativeMethod,
+                    datatype: DataType::builtin(
+                        VariantType::Callable,
+                        TypeSource::AnnotatedExplicit,
+                    ),
+                    value: None,
+                    is_static: true,
+                    local_node: None,
+                    script_value: None,
+                }));
+            }
+            return self.lookup_native(&base.native_type, name);
         }
         Lookup::Unknown
     }
@@ -1750,6 +1785,25 @@ impl<'a> Analyzer<'a> {
         if let Some(syntax) = syntax {
             self.warn(var, "GET_NODE_DEFAULT_WITHOUT_ONREADY", vec![syntax.into()]);
         }
+    }
+
+    /// `make_array_reduced_value` for an untyped array literal whose
+    /// elements are constants (or such arrays).
+    fn array_reduced_value(&self, expr: NodeId) -> Option<Variant> {
+        if self.node(expr).is_constant {
+            return Some(self.node(expr).reduced_value.clone());
+        }
+        let Kind::Array { elements } = &self.node(expr).kind else {
+            return None;
+        };
+        if self.dt(expr).has_container_element_type(0) {
+            return None;
+        }
+        let values = elements
+            .iter()
+            .map(|e| self.array_reduced_value(*e))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Variant::Array(values))
     }
 
     /// `resolve_annotation`, for the constant check only: an argument is
@@ -2541,6 +2595,14 @@ impl<'a> Analyzer<'a> {
                 && init_kind_is_container
             {
                 self.update_literal_element_types(init, &specified);
+            }
+            if is_constant
+                && !self.node(init).is_constant
+                && let Some(v) = self.array_reduced_value(init)
+            {
+                // `make_expression_reduced_value`, for untyped arrays.
+                self.p.tree[init].is_constant = true;
+                self.p.tree[init].reduced_value = v;
             }
             let init_constant =
                 self.node(init).is_constant || self.opaque_constants.contains(&init);
@@ -3798,7 +3860,7 @@ impl<'a> Analyzer<'a> {
                 false_expr,
             } => self.reduce_ternary_op(expr, condition, true_expr, false_expr, is_root),
             Kind::Array { elements } => {
-                for e in elements {
+                for &e in &elements {
                     self.reduce_expression(e, false);
                 }
                 let mut t = DataType::builtin(VariantType::Array, TypeSource::AnnotatedExplicit);
@@ -4919,6 +4981,25 @@ impl<'a> Analyzer<'a> {
         if !native.is_empty() && !self.e.class_exists(&native) {
             return SigLookup::Unknown;
         }
+        // `ClassDB::is_abstract`: every class of the API that can't be
+        // instantiated and isn't a singleton (checked against Godot 4.7.2).
+        if is_constructor
+            && !native.is_empty()
+            && !self.e.classes[&native].instantiable
+            && !self.e.singletons.contains(&native)
+        {
+            let msg = match base.kind {
+                TypeKind::Class => {
+                    let file = base.class_fqcn.rsplit('/').next().unwrap_or("");
+                    format!(
+                        "Class \"{file}\" cannot be constructed as it is based on abstract native class \"{native}\"."
+                    )
+                }
+                _ => format!("Native class \"{native}\" cannot be constructed as it is abstract."),
+            };
+            self.push_error(msg, call);
+            return SigLookup::Error;
+        }
         let function_name = if is_constructor { "_init" } else { function };
         if base.kind == TypeKind::Class {
             let mut t = base.clone();
@@ -5129,6 +5210,44 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A built-in type's constructor call: `Vector2(1, 2)`.
+    /// The checks Godot's utility functions make when called on constants
+    /// (the call itself, while analyzing), for those whose outcome only
+    /// depends on the arguments' types. Whether the call succeeds.
+    fn call_utility_on_constants(&mut self, function_name: &str, arguments: &[NodeId]) -> bool {
+        use VariantType::*;
+        let [arg] = arguments else {
+            return false;
+        };
+        let t = self.dt(*arg);
+        if t.unknown || t.kind != TypeKind::Builtin || !t.is_hard_type() {
+            return false;
+        }
+        let ty = t.builtin_type;
+        let message = match function_name {
+            "floor" | "ceil" | "round" | "abs" | "sign" => {
+                if matches!(
+                    ty,
+                    Int | Float | Vector2 | Vector2i | Vector3 | Vector3i | Vector4 | Vector4i
+                ) {
+                    return true;
+                }
+                r#"Argument "x" must be "int", "float", "Vector2", "Vector2i", "Vector3", "Vector3i", "Vector4", or "Vector4i"."#.to_string()
+            }
+            "len" => {
+                if matches!(ty, String | StringName | Dictionary | Array) || is_type_shared(ty) {
+                    return true;
+                }
+                format!("Value of type '{}' can't provide a length.", ty.name())
+            }
+            _ => return false,
+        };
+        self.push_error(
+            format!("Invalid argument for \"{function_name}()\" function: {message}"),
+            *arg,
+        );
+        false
+    }
+
     fn reduce_builtin_constructor(
         &mut self,
         call: NodeId,
@@ -5256,7 +5375,7 @@ impl<'a> Analyzer<'a> {
         let mut all_constant = true;
         for a in &arguments {
             self.reduce_expression(*a, false);
-            all_constant &= self.node(*a).is_constant;
+            all_constant &= self.node(*a).is_constant || self.opaque_constants.contains(a);
         }
         // `emit_signal("x")`, `connect("x", ...)`: implicit uses of a signal.
         if matches!(
@@ -5291,14 +5410,19 @@ impl<'a> Analyzer<'a> {
                 {
                     self.count_member_usage(&s);
                 }
-                let t = self.reduce_builtin_constructor(
+                let ty = self.reduce_builtin_constructor(
                     expr,
                     t,
                     &function_name,
                     &arguments,
                     all_constant,
                 );
-                return self.set_dt(expr, t);
+                if all_constant && !is_type_shared(t) {
+                    // Godot constructs it here: a constant, of a value the
+                    // port doesn't compute.
+                    self.opaque_constants.insert(expr);
+                }
+                return self.set_dt(expr, ty);
             }
             let utility = match self.gdscript_function_sig(&function_name) {
                 Some(sig) => Some((sig, true)),
@@ -5333,6 +5457,8 @@ impl<'a> Analyzer<'a> {
                 };
                 if !(all_constant && is_const_function) {
                     self.validate_call_arg(expr, &function_name, &sig, &arguments);
+                } else if self.call_utility_on_constants(&function_name, &arguments) {
+                    self.opaque_constants.insert(expr);
                 }
                 let ret = if sig.ret.kind == TypeKind::Variant || is_void {
                     sig.ret.clone()
@@ -6009,6 +6135,18 @@ impl<'a> Analyzer<'a> {
                             kind: TypeKind::Variant,
                             ..Default::default()
                         }
+                    }
+                }
+                (Variant::Array(items), Variant::Int(i)) => {
+                    let len = items.len() as i64;
+                    let at = if *i < 0 { i + len } else { *i };
+                    if (0..len).contains(&at) {
+                        let v = items[at as usize].clone();
+                        self.p.tree[expr].is_constant = true;
+                        self.p.tree[expr].reduced_value = v.clone();
+                        type_from_variant(&v)
+                    } else {
+                        DataType::unknown()
                     }
                 }
                 (Variant::Nil | Variant::Bool(_) | Variant::Int(_) | Variant::Float(_), _) => {
