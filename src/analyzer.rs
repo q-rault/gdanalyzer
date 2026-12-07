@@ -3787,7 +3787,33 @@ impl<'a> Analyzer<'a> {
                         _ => self.reduce_expression(t, false),
                     }
                 }
-                self.set_dt(expr, DataType::unknown());
+                let Some(t) = to_await else {
+                    return self.set_dt(expr, DataType::unknown());
+                };
+                let to_await_type = self.dt(t);
+                if to_await_type.unknown || !Self::checkable(&to_await_type) {
+                    return self.set_dt(expr, DataType::unknown());
+                }
+                let mut await_type = to_await_type.clone();
+                if await_type.is_hard_type()
+                    && await_type.kind == TypeKind::Builtin
+                    && await_type.builtin_type == VariantType::Signal
+                {
+                    // The result of waiting for a signal can't be inferred.
+                    await_type.kind = TypeKind::Variant;
+                    await_type.type_source = TypeSource::Undetected;
+                } else if self.node(t).is_constant {
+                    self.p.tree[expr].is_constant = true;
+                    self.p.tree[expr].reduced_value = self.node(t).reduced_value.clone();
+                }
+                await_type.is_coroutine = false;
+                if !to_await_type.is_coroutine
+                    && !to_await_type.is_variant()
+                    && to_await_type.builtin_type != VariantType::Signal
+                {
+                    self.warn(expr, "REDUNDANT_AWAIT", vec![]);
+                }
+                self.set_dt(expr, await_type);
             }
             Kind::Cast { operand, cast_type } => self.reduce_cast(expr, operand, cast_type),
             Kind::Preload { path, .. } => self.reduce_preload(expr, path),
