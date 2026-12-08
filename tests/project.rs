@@ -514,6 +514,38 @@ func f() -> void:\n\
 }
 
 #[test]
+fn types_not_found_in_containers_signals_and_loops() {
+    // Checked against Godot 4.7.2: `Array[Missing]` is an untyped Array,
+    // a loop variable of a type not found a weak Variant, and a signal's
+    // parameter types are resolved with the signal.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+var m3: Array[Missing] = []\n\
+var m5: Dictionary[String, Missing] = {}\n\
+signal sig(x: Missing)\n\
+func f() -> void:\n\
+\tvar a := m3[0]\n\
+\tvar b := m5[\"a\"]\n\
+\tfor k: Missing in [1, 2]:\n\
+\t\tvar c := k\n\
+\t\tprint(c)\n\
+\tprint(a, b)\n",
+    )]);
+    assert_eq!(
+        check(&p, "res://a.gd"),
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 3: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 4: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 6: Cannot infer the type of \"a\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 7: Cannot infer the type of \"b\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 8: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 9: Cannot infer the type of \"c\" variable because the value doesn't have a set type.\n"
+    );
+}
+
+#[test]
 fn a_missing_preload_is_a_null_object() {
     // Checked against Godot 4.7.2: the value is an object, null, not `null`.
     // It converts to no builtin type, and only compares with `null` or is
@@ -535,7 +567,11 @@ func f() -> void:\n\
 \tvar s: String = U\n\
 \tvar o: Object = U\n\
 \tvar q: bool = Q\n\
-\tprint(d, s, o, q, P, M, I)\n",
+\tprint(d, s, o, q, P, M, I)\n\
+const IN_STRING = U in \"abc\"\n\
+const IN_PACKED = U in PackedStringArray([\"a\"])\n\
+const IN_OBJECT = 1 in U\n\
+const IN_ARRAY = U in [null]\n",
     )
     .unwrap();
     let p = gdanalyzer::project::Project::open(&root);
@@ -548,7 +584,10 @@ func f() -> void:\n\
 >> ERROR at line 3: Failed to convert a value of type \"<unresolved type>\" to \"int\".\n\
 >> ERROR at line 4: Assigned value for constant \"P\" isn't a constant expression.\n\
 >> ERROR at line 9: Failed to convert a value of type \"<unresolved type>\" to \"int\".\n\
->> ERROR at line 10: Failed to convert a value of type \"<unresolved type>\" to \"String\".\n"
+>> ERROR at line 10: Failed to convert a value of type \"<unresolved type>\" to \"String\".\n\
+>> ERROR at line 14: Assigned value for constant \"IN_STRING\" isn't a constant expression.\n\
+>> ERROR at line 15: Assigned value for constant \"IN_PACKED\" isn't a constant expression.\n\
+>> ERROR at line 16: Assigned value for constant \"IN_OBJECT\" isn't a constant expression.\n"
     );
 }
 

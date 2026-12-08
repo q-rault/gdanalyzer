@@ -16,9 +16,13 @@ this checkout of gdanalyzer, so local changes are tested.
 Godot's results are cached (they don't change with gdanalyzer), keyed by the
 project's scripts and settings and by the Godot version.
 
+    scripts/differential.py                              # tests/godot-cases only
     scripts/differential.py ../lol-clone ../newgame      # local projects
     scripts/differential.py --corpus                     # scripts/corpus.json
     scripts/differential.py --corpus --fetch             # clone what is missing
+
+The small projects of tests/godot-cases, each one a case checked against
+Godot while porting a rule, are always included (unless --no-cases).
 
 The corpus is cloned into --cache (default ../gdanalyzer-corpus) only with
 --fetch.
@@ -129,6 +133,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("projects", nargs="*", type=Path, help="local Godot projects")
     parser.add_argument("--corpus", action="store_true", help="also check scripts/corpus.json")
+    parser.add_argument("--no-cases", action="store_true", help="leave out tests/godot-cases")
     parser.add_argument("--fetch", action="store_true", help="clone corpus repositories that are missing")
     parser.add_argument("--cache", type=Path, default=ROOT.parent / "gdanalyzer-corpus")
     parser.add_argument("--gdcompile-dir", type=Path, default=ROOT.parent / "gdcompile")
@@ -140,6 +145,8 @@ def main() -> int:
 
     # Nested projects included: each folder with a project.godot.
     projects = [q for p in args.projects for q in projects_of(p.resolve())]
+    if not args.no_cases:
+        projects += projects_of(ROOT / "tests" / "godot-cases")
     if args.corpus:
         projects += corpus_projects(args.cache, args.fetch)
     if not projects:

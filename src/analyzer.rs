@@ -1491,6 +1491,7 @@ impl<'a> Analyzer<'a> {
             match m.kind {
                 MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
                 MemberKind::Function => self.resolve_function_signature(m.node),
+                MemberKind::Signal => self.resolve_signal_parameters(m.node),
                 MemberKind::Enum => self.resolve_enum(m.node),
                 MemberKind::EnumValue => {
                     if let Some(e) = m.enum_value.as_ref().and_then(|v| v.parent_enum) {
@@ -2013,6 +2014,19 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// `resolve_class_member` on a signal: its parameters' types.
+    fn resolve_signal_parameters(&mut self, signal: NodeId) {
+        let Kind::Signal { parameters, .. } = &self.node(signal).kind else {
+            return;
+        };
+        for param in parameters.clone() {
+            if let Some(spec) = self.assignable(param).and_then(|a| a.datatype_specifier) {
+                let t = self.resolve_datatype(spec);
+                self.set_dt(param, Self::type_from_metatype(&t));
+            }
+        }
+    }
+
     fn resolve_inner_external_bases(&mut self, class: NodeId) {
         let members = self.p.tree.class(class).members.clone();
         for m in members {
@@ -2449,6 +2463,28 @@ impl<'a> Analyzer<'a> {
         Some(Variant::Array(values))
     }
 
+    /// `make_call_reduced_value` on a builtin constructor whose arguments
+    /// all reduce: a constant Godot builds, though the port doesn't.
+    fn reduced_construction(&self, expr: NodeId) -> bool {
+        let Kind::Call {
+            arguments,
+            function_name,
+            ..
+        } = &self.node(expr).kind
+        else {
+            return false;
+        };
+        let t = self.dt(expr);
+        t.kind == TypeKind::Builtin
+            && !t.unknown
+            && t.builtin_type.name() == function_name
+            && arguments.iter().all(|&a| {
+                self.array_reduced_value(a).is_some()
+                    || self.opaque_constants.contains(&a)
+                    || self.reduced_construction(a)
+            })
+    }
+
     /// `make_binary_op_reduced_value` on a constant null object, which only
     /// compares with `null` or an object, or is tested as a boolean: `None` when `expr` isn't such an
     /// operation, `Some(None)` when Godot's evaluation fails.
@@ -2461,7 +2497,26 @@ impl<'a> Analyzer<'a> {
         else {
             return None;
         };
-        let (lv, rv) = (self.array_reduced_value(l)?, self.array_reduced_value(r)?);
+        let lv = self.array_reduced_value(l)?;
+        let Some(rv) = self.array_reduced_value(r) else {
+            // A constant whose value the port doesn't hold (`Vector2(1, 2)`):
+            // its type tells whether it can hold an object.
+            let rt = self.dt(r);
+            let opaque = self.node(r).is_constant
+                || self.opaque_constants.contains(&r)
+                || self.reduced_construction(r);
+            let container = matches!(
+                rt.builtin_type,
+                VariantType::Array | VariantType::Dictionary
+            );
+            return (operation == BinaryOp::ContentTest
+                && lv == Variant::NullObject
+                && opaque
+                && !rt.unknown
+                && rt.kind == TypeKind::Builtin
+                && !container)
+                .then_some(None);
+        };
         if lv != Variant::NullObject && rv != Variant::NullObject {
             return None;
         }
@@ -2471,12 +2526,13 @@ impl<'a> Analyzer<'a> {
             BinaryOp::CompNotEqual if nullish(&lv) && nullish(&rv) => Some(Variant::Bool(false)),
             BinaryOp::LogicAnd => Some(Variant::Bool(lv.booleanize() && rv.booleanize())),
             BinaryOp::LogicOr => Some(Variant::Bool(lv.booleanize() || rv.booleanize())),
+            // An object is only looked for in an array (or a dictionary, whose
+            // value the port doesn't hold), and contains nothing.
             BinaryOp::ContentTest => match &rv {
                 Variant::Array(items) if lv == Variant::NullObject => {
                     Some(Variant::Bool(items.iter().any(nullish)))
                 }
-                // Not checked against Godot.
-                _ => return None,
+                _ => None,
             },
             _ => None,
         })
@@ -3107,9 +3163,18 @@ impl<'a> Analyzer<'a> {
                 return DataType::unknown();
             }
             for (i, c) in containers.iter().enumerate() {
+                let errors = self.p.errors.len();
                 let mut t = self.resolve_datatype(*c);
                 if t.unknown {
+                    if self.p.errors.len() > errors {
+                        // A type not found is a Variant (`bad_type`): no
+                        // element type, the error being reported.
+                        continue;
+                    }
                     return DataType::unknown();
+                }
+                if t.kind == TypeKind::Variant {
+                    continue;
                 }
                 // Enum element types are values, not constants.
                 t.is_constant = false;
@@ -4435,7 +4500,7 @@ impl<'a> Analyzer<'a> {
                 if let Some(v) = variable {
                     let mut t = variable_type.clone();
                     if let Some(spec) = datatype_specifier {
-                        let specified = self.resolve_datatype(spec);
+                        let specified = self.resolve_datatype_or_bad(spec);
                         t = self.check_for_variable(list, &variable_type, &specified, spec);
                     }
                     self.set_dt(v, t);
