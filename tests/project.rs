@@ -681,3 +681,69 @@ func f(x: Missing) -> void:\n\
     assert!(!out.contains("line 10:"), "{out}");
     assert!(!out.contains("line 11:"), "{out}");
 }
+
+#[test]
+fn missing_files_and_failed_constants_across_scripts() {
+    // Checked against Godot 4.7.2.
+    let dir = std::env::temp_dir().join(format!("gdanalyzer-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [
+        (
+            "project.godot",
+            "config_version=5\n\n[autoload]\n\nGone=\"*res://gone.gd\"\n",
+        ),
+        (
+            "grid.gd",
+            "class_name Grid\nextends Node\nconst W: int = Missing.W\n",
+        ),
+        // A constant of another script whose value failed is `null`.
+        (
+            "gen.gd",
+            "extends Node\nconst _W: int = Grid.W\nfunc f() -> void:\n\tvar a := _W - 1\n\tvar b := float(_W)\n\tvar c := _W / 2.0\n\tvar d := 1.0 - c\n\tprint(a, b, d)\n",
+        ),
+        // An autoload without its script is a Node.
+        (
+            "uses_gone.gd",
+            "extends Node\nfunc f() -> void:\n\tvar a := Gone.anything\n\tvar n: Node = Gone\n\tprint(a, n)\n",
+        ),
+        // A missing base path stops the analysis, inner classes included.
+        (
+            "orphan.gd",
+            "@tool\nextends \"res://missing.gd\"\nclass Inner extends \"res://nope.gd\":\n\tpass\nfunc f() -> void:\n\tvar b: int = \"s\"\n",
+        ),
+        (
+            "inner_orphan.gd",
+            "extends Node\nclass Inner extends \"res://nope.gd\":\n\tpass\nfunc f() -> void:\n\tvar b: int = \"s\"\n",
+        ),
+    ];
+    for (path, source) in files {
+        std::fs::write(dir.join(path), source).unwrap();
+    }
+    let p = Project::open(&dir);
+    assert_eq!(
+        check(&p, "res://gen.gd"),
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 4: Invalid operands to operator -, Nil and int.\n\
+>> ERROR at line 4: Cannot infer the type of \"a\" variable because the value is \"null\".\n\
+>> ERROR at line 5: No constructor of \"float\" matches the signature \"float(int)\".\n\
+>> ERROR at line 6: Invalid operands to operator /, Nil and float.\n\
+>> ERROR at line 6: Cannot infer the type of \"c\" variable because the value is \"null\".\n\
+>> ERROR at line 7: Cannot infer the type of \"d\" variable because the value doesn't have a set type.\n"
+    );
+    let out = check(&p, "res://uses_gone.gd");
+    assert!(
+        out.contains("line 3: Cannot infer the type of \"a\""),
+        "{out}"
+    );
+    assert!(!out.contains("line 4"), "{out}");
+    assert_eq!(
+        check(&p, "res://orphan.gd"),
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 2: Could not resolve super class path \"res://missing.gd\".\n"
+    );
+    assert_eq!(
+        check(&p, "res://inner_orphan.gd"),
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 2: Could not resolve super class path \"res://nope.gd\".\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

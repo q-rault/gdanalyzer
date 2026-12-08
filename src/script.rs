@@ -131,6 +131,10 @@ pub struct ParsedScript {
     /// script still being analyzed (a dependency cycle): member name →
     /// (that script's path, the member it reached).
     pub(crate) external_waits: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// Expressions Godot gives the constant value `null` although their type
+    /// isn't `Nil`: initializers of typed constants that failed, and the
+    /// names of such constants. Read from other scripts too.
+    pub(crate) nil_values: std::collections::HashSet<NodeId>,
 }
 
 impl ParsedScript {
@@ -143,6 +147,7 @@ impl ParsedScript {
             warning_ignored_lines: Default::default(),
             warning_ignore_start_lines: Default::default(),
             has_icon: false,
+            nil_values: Default::default(),
             is_tool: false,
             has_syntax_errors: false,
             eof_line: 1,

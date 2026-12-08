@@ -164,6 +164,9 @@ struct Hit {
     /// For a constant holding a script (`preload("a.gd")`), the script's
     /// meta type, whatever the constant's declared type.
     script_value: Option<DataType>,
+    /// A constant whose value is `null` in Godot though its type isn't
+    /// `Nil` (`ParsedScript::nil_values`).
+    nil_value: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,11 +199,8 @@ pub struct Analyzer<'a> {
     /// Constant expressions whose value the port doesn't hold, only the
     /// type (`Color.RED`): constant for checks, never folded.
     opaque_constants: HashSet<NodeId>,
-    /// Initializers of this script's constants that Godot found not
-    /// constant: the constant is still one, of value `null`.
-    nil_constants: HashSet<NodeId>,
-    /// Identifiers naming one of `nil_constants`.
-    nil_identifiers: HashSet<NodeId>,
+    /// A class's inheritance failed with an error: Godot analyzes no further.
+    inheritance_failed: bool,
     /// Identifiers reported as not declared.
     undeclared: HashSet<NodeId>,
     /// The type Godot gives a function without a return type once its body
@@ -489,9 +489,8 @@ impl<'a> Analyzer<'a> {
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
             opaque_constants: HashSet::new(),
-            nil_constants: HashSet::new(),
+            inheritance_failed: false,
             undeclared: HashSet::new(),
-            nil_identifiers: HashSet::new(),
             inferred_returns: HashMap::new(),
             member_source: None,
             from_lambda_body: false,
@@ -516,6 +515,10 @@ impl<'a> Analyzer<'a> {
         let Some(head) = self.p.head else { return };
         self.collect_owners(head);
         self.resolve_class_inheritance_recursive(head);
+        if self.inheritance_failed {
+            // `analyze` stops when `resolve_inheritance` fails.
+            return;
+        }
         self.resolve_class(head);
     }
 
@@ -678,7 +681,14 @@ impl<'a> Analyzer<'a> {
     }
 
     fn resolve_class_inheritance_recursive(&mut self, class: NodeId) {
+        let failed_before = std::mem::take(&mut self.inheritance_failed);
         self.resolve_class_inheritance(class);
+        let failed = self.inheritance_failed;
+        self.inheritance_failed |= failed_before;
+        if failed {
+            // Godot returns before the inner classes.
+            return;
+        }
         let members = self.p.tree.class(class).members.clone();
         for m in members {
             if m.kind == MemberKind::Class {
@@ -739,13 +749,17 @@ impl<'a> Analyzer<'a> {
         let base = if !extends_used {
             DataType::native("RefCounted", TypeSource::AnnotatedInferred)
         } else {
-            self.resolve_extends(class, &extends, &extends_path)
+            let errors = self.p.errors.len();
+            let base = self.resolve_extends(class, &extends, &extends_path);
+            self.inheritance_failed |= self.p.errors.len() > errors;
+            base
         };
         if base.kind == TypeKind::Class
             && let Some(base_ref) = self.class_ref(&base)
             && self.inherits_from(&base_ref, class)
         {
             self.push_error("Cyclic inheritance.", class);
+            self.inheritance_failed = true;
             self.p.tree.class_mut(class).base_type = DataType::unknown();
         } else {
             class_type.native_type = if base.unknown {
@@ -798,6 +812,17 @@ impl<'a> Analyzer<'a> {
         if !extends_path.is_empty() {
             let path = crate::project::resolve_path(&self.p.script_path, extends_path);
             base = self.script_head_type(&path);
+            if base.unknown
+                && self
+                    .project
+                    .is_some_and(|p| p.is_on_disk() && !p.exists(&path))
+            {
+                self.push_error(
+                    format!("Could not resolve super class path \"{path}\"."),
+                    class,
+                );
+                return DataType::unknown();
+            }
             self.warn_missing_tool(class, &path);
         } else {
             let Some(&id) = extends.first() else {
@@ -1001,6 +1026,7 @@ impl<'a> Analyzer<'a> {
                     is_static: true,
                     local_node: c.script.is_none().then_some(c.id),
                     script_value: None,
+                    nil_value: false,
                 }));
             }
             if let Some(m) = data.get_member(name).cloned() {
@@ -1062,12 +1088,14 @@ impl<'a> Analyzer<'a> {
                 is_static: true,
                 local_node: Some(m.node),
                 script_value: None,
+                nil_value: false,
             };
         }
         let tree = self.tree_of(c);
         let node = &tree[m.node];
         let mut value = None;
         let mut script_value = None;
+        let mut nil_value = false;
         let mut is_static = false;
         let datatype = match m.kind {
             MemberKind::Variable => {
@@ -1083,9 +1111,14 @@ impl<'a> Analyzer<'a> {
                     _ => None,
                 };
                 if let Some(i) = init {
+                    let nil_values = match &c.script {
+                        Some(s) => &s.nil_values,
+                        None => &self.p.nil_values,
+                    };
+                    nil_value = nil_values.contains(&i);
                     if tree[i].is_constant {
                         value = Some(tree[i].reduced_value.clone());
-                    } else if c.script.is_none() && self.nil_constants.contains(&i) {
+                    } else if nil_value {
                         // `reduce_identifier` takes the initializer's
                         // reduced value, never set: `null`.
                         value = Some(Variant::Nil);
@@ -1158,6 +1191,7 @@ impl<'a> Analyzer<'a> {
             is_static,
             local_node: local.then_some(m.node),
             script_value,
+            nil_value,
         }
     }
 
@@ -1193,6 +1227,7 @@ impl<'a> Analyzer<'a> {
                         is_static: true,
                         local_node: None,
                         script_value: None,
+                        nil_value: false,
                     }));
                 }
                 let member = data.get_member(member_name).cloned();
@@ -1251,6 +1286,7 @@ impl<'a> Analyzer<'a> {
                     is_static: true,
                     local_node: None,
                     script_value: None,
+                    nil_value: false,
                 }));
             }
             return self.lookup_native(&base.native_type, name);
@@ -1271,6 +1307,7 @@ impl<'a> Analyzer<'a> {
                 is_static: false,
                 local_node: None,
                 script_value: None,
+                nil_value: false,
             }))
         };
         if let Some(owner) =
@@ -1336,6 +1373,7 @@ impl<'a> Analyzer<'a> {
                 is_static: false,
                 local_node: None,
                 script_value: None,
+                nil_value: false,
             }));
         }
         Lookup::NotFound
@@ -3131,7 +3169,7 @@ impl<'a> Analyzer<'a> {
             let init_constant =
                 self.node(init).is_constant || self.opaque_constants.contains(&init);
             if is_constant && !init_constant && self.surely_not_constant(init) {
-                self.nil_constants.insert(init);
+                self.p.nil_values.insert(init);
                 self.push_error(
                     format!("Assigned value for {kind} \"{name}\" isn't a constant expression."),
                     init,
@@ -4770,7 +4808,16 @@ impl<'a> Analyzer<'a> {
             let t = match self.singleton_script(&name) {
                 Some(path) => {
                     let head = self.script_head_type(&path);
-                    if head.unknown {
+                    if head.unknown
+                        && self
+                            .project
+                            .is_some_and(|p| p.is_on_disk() && !p.exists(&path))
+                    {
+                        // No script to type it from: "at least a Node".
+                        let mut t = DataType::native("Node", TypeSource::AnnotatedExplicit);
+                        t.is_constant = true;
+                        t
+                    } else if head.unknown {
                         head
                     } else {
                         let mut t = Self::type_from_metatype(&head);
@@ -4936,12 +4983,8 @@ impl<'a> Analyzer<'a> {
                         Some(v) => {
                             self.p.tree[id].is_constant = true;
                             self.p.tree[id].reduced_value = v.clone();
-                            let init = hit.local_node.and_then(|n| match &self.node(n).kind {
-                                Kind::Constant(a) => a.initializer,
-                                _ => None,
-                            });
-                            if init.is_some_and(|i| self.nil_constants.contains(&i)) {
-                                self.nil_identifiers.insert(id);
+                            if hit.nil_value {
+                                self.p.nil_values.insert(id);
                             }
                         }
                         None => t.unknown = true,
@@ -5040,8 +5083,10 @@ impl<'a> Analyzer<'a> {
                         ),
                         expr,
                     );
+                    // `type_from_variant` of the failed result: `null`.
                     self.p.tree[expr].is_constant = true;
-                    self.set_dt(expr, DataType::unknown());
+                    self.p.tree[expr].reduced_value = Variant::Nil;
+                    self.set_dt(expr, type_from_variant(&Variant::Nil));
                 }
                 Eval::Unsupported => self.set_dt(expr, DataType::unknown()),
             }
@@ -6045,7 +6090,7 @@ impl<'a> Analyzer<'a> {
         let nil_at: Vec<usize> = (0..arguments.len())
             .filter(|&i| {
                 let t = &types[i];
-                self.nil_identifiers.contains(&arguments[i])
+                self.p.nil_values.contains(&arguments[i])
                     && !t.unknown
                     && t.kind == TypeKind::Builtin
                     && t.builtin_type != VariantType::Nil
@@ -6895,6 +6940,9 @@ impl<'a> Analyzer<'a> {
                 if self.node(attr).is_constant {
                     self.p.tree[expr].is_constant = true;
                     self.p.tree[expr].reduced_value = self.node(attr).reduced_value.clone();
+                    if self.p.nil_values.contains(&attr) {
+                        self.p.nil_values.insert(expr);
+                    }
                     if self.enum_refs.contains(&attr) {
                         self.enum_refs.insert(expr);
                     }
