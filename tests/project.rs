@@ -762,6 +762,69 @@ func f(g: Grid) -> void:\n\
 }
 
 #[test]
+fn a_base_script_that_fails_is_reported_by_its_children() {
+    // Checked against Godot 4.7.2: the base's interface, then its function
+    // bodies, are resolved before the class's own; every interface comes
+    // before any body.
+    let p = project(&[
+        (
+            "res://grid.gd",
+            "class_name Grid\nextends Node\nconst W: int = Missing.W\nfunc setup(a: Missing2) -> void:\n\tpass\n",
+        ),
+        (
+            "res://b2.gd",
+            "class_name B2\nextends Node\nfunc g() -> void:\n\tvar x: int = \"s\"\n",
+        ),
+        (
+            "res://base3.gd",
+            "extends Node\nconst W: int = Missing.W\nfunc g() -> void:\n\tvar x: int = \"s\"\n",
+        ),
+        (
+            "res://child.gd",
+            "# comment\n\nextends Grid\nfunc f() -> void:\n\tsetup(null)\n\tprint(W)\n",
+        ),
+        (
+            "res://child2.gd",
+            "@tool\nclass_name C2\nextends B2\nfunc f() -> void:\n\tg()\n",
+        ),
+        (
+            "res://child3.gd",
+            "extends \"res://base3.gd\"\nfunc f() -> void:\n\tprint(W)\n",
+        ),
+        (
+            "res://child4.gd",
+            "extends Node\nfunc f() -> void:\n\tvar x: int = Grid.W\nclass Inner extends Grid:\n\tpass\n",
+        ),
+    ]);
+    let errors = |path| {
+        check(&p, path)
+            .lines()
+            .filter(|l| l.contains("Could not resolve"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors("res://child.gd"),
+        [r#">> ERROR at line 3: Could not resolve class "Grid"."#]
+    );
+    assert_eq!(
+        errors("res://child2.gd"),
+        [r#">> ERROR at line 2: Could not resolve class "B2"."#]
+    );
+    assert_eq!(
+        errors("res://child3.gd"),
+        [
+            r#">> ERROR at line 1: Could not resolve class "res://base3.gd"."#,
+            r#">> ERROR at line 1: Could not resolve class "res://base3.gd"."#,
+        ]
+    );
+    assert_eq!(
+        errors("res://child4.gd"),
+        [r#">> ERROR at line 4: Could not resolve class "Grid"."#]
+    );
+}
+
+#[test]
 fn missing_files_and_failed_constants_across_scripts() {
     // Checked against Godot 4.7.2.
     let dir = std::env::temp_dir().join(format!("gdanalyzer-missing-{}", std::process::id()));

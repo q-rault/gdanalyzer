@@ -219,6 +219,10 @@ pub struct Analyzer<'a> {
     /// Members of other scripts resolved so far: Godot shares their parser
     /// for the whole analysis, so it resolves each once.
     external_resolved: HashSet<(String, NodeId)>,
+    /// Classes of other scripts whose interface, or body, was resolved as
+    /// the base of a class here.
+    external_interfaces: HashSet<(String, NodeId)>,
+    external_bodies: HashSet<(String, NodeId)>,
     /// How many lambda bodies are being resolved.
     lambda_body_depth: usize,
     /// The enum values whose custom value is being reduced.
@@ -504,6 +508,8 @@ impl<'a> Analyzer<'a> {
             lambda_body_depth: 0,
             member_stack: Vec::new(),
             external_resolved: HashSet::new(),
+            external_interfaces: HashSet::new(),
+            external_bodies: HashSet::new(),
             resolving_enum_values: HashSet::new(),
             current_enum: None,
             current_enum_index: 0,
@@ -1442,6 +1448,7 @@ impl<'a> Analyzer<'a> {
         let prev_function = self.current_function.take();
 
         self.resolve_class_inheritance(class);
+        self.resolve_external_base(class, false);
 
         let members = self.p.tree.class(class).members.clone();
         for m in &members {
@@ -1488,6 +1495,11 @@ impl<'a> Analyzer<'a> {
                 _ => {}
             }
         }
+        // Godot resolves every interface before any body: inner classes'
+        // bases included.
+        self.resolve_inner_external_bases(class);
+        self.resolve_external_base(class, true);
+        let body_errors = self.p.errors.len();
         for m in &members {
             match m.kind {
                 MemberKind::Function => self.resolve_function_body(m.node),
@@ -1523,6 +1535,9 @@ impl<'a> Analyzer<'a> {
                 }
                 _ => {}
             }
+        }
+        if self.p.errors.len() > body_errors {
+            self.p.failing_bodies.insert(class);
         }
         for m in &members {
             if m.kind == MemberKind::Class {
@@ -1918,7 +1933,11 @@ impl<'a> Analyzer<'a> {
         if let Some(&(top, _)) = self.member_stack.last()
             && top != node
         {
-            self.p.member_deps.entry(top).or_default().push((None, node));
+            self.p
+                .member_deps
+                .entry(top)
+                .or_default()
+                .push((None, node));
         }
         if resolved || self.resolving.contains(&node) {
             return false;
@@ -1966,6 +1985,94 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// `resolve_class_interface`, then `resolve_class_body`, on a base of
+    /// `class` in another script: Godot resolves it in that script's shared
+    /// parser, and reports here when that pushes errors there.
+    fn resolve_external_base(&mut self, class: NodeId, body: bool) {
+        let base = self.p.tree.class(class).base_type.clone();
+        let Some(ClassRef {
+            script: Some(script),
+            id,
+        }) = self.class_ref(&base)
+        else {
+            return;
+        };
+        let fails = if body {
+            self.external_body_fails(&script, id)
+        } else {
+            self.external_interface_fails(&script, id)
+        };
+        if fails {
+            let fqcn = script.tree.class(id).fqcn.clone();
+            self.push_error(format!("Could not resolve class \"{fqcn}\"."), class);
+        }
+    }
+
+    fn resolve_inner_external_bases(&mut self, class: NodeId) {
+        let members = self.p.tree.class(class).members.clone();
+        for m in members {
+            if m.kind == MemberKind::Class {
+                self.resolve_external_base(m.node, false);
+                self.resolve_inner_external_bases(m.node);
+            }
+        }
+    }
+
+    /// Resolves the interface of `class` of `script` (its base's first),
+    /// unless done already: whether that pushes errors.
+    fn external_interface_fails(&mut self, script: &Rc<ParsedScript>, class: NodeId) -> bool {
+        if !self
+            .external_interfaces
+            .insert((script.script_path.clone(), class))
+        {
+            return false;
+        }
+        let data = script.tree.class(class);
+        let mut fails = match self.class_ref(&data.base_type) {
+            Some(ClassRef {
+                script: Some(base_script),
+                id,
+            }) => self.external_interface_fails(&base_script, id),
+            _ => false,
+        };
+        for m in &data.members {
+            if !matches!(
+                m.kind,
+                MemberKind::Variable | MemberKind::Constant | MemberKind::Function
+            ) {
+                continue;
+            }
+            let key = (script.script_path.clone(), m.node);
+            if !self.external_resolved.contains(&key)
+                && self.member_fails(script, m.node, &mut HashSet::new())
+            {
+                fails = true;
+            }
+            self.mark_external_resolved(script, m.node);
+        }
+        fails
+    }
+
+    /// Resolves the function bodies of `class` of `script` (its base's
+    /// first), unless done already: whether that pushes errors.
+    fn external_body_fails(&mut self, script: &Rc<ParsedScript>, class: NodeId) -> bool {
+        if !self
+            .external_bodies
+            .insert((script.script_path.clone(), class))
+        {
+            return false;
+        }
+        let base = script.tree.class(class).base_type.clone();
+        let base_fails = match self.class_ref(&base) {
+            Some(ClassRef {
+                script: Some(base_script),
+                id,
+            }) => self.external_body_fails(&base_script, id),
+            _ => false,
+        };
+        base_fails || script.failing_bodies.contains(&class)
+    }
+
     /// Whether resolving `member` of `script` from scratch pushes errors.
     fn member_fails(
         &self,
@@ -1973,7 +2080,8 @@ impl<'a> Analyzer<'a> {
         member: NodeId,
         visited: &mut HashSet<(String, NodeId)>,
     ) -> bool {
-        if !visited.insert((script.script_path.clone(), member)) {
+        let key = (script.script_path.clone(), member);
+        if self.external_resolved.contains(&key) || !visited.insert(key) {
             return false;
         }
         if script.failing_members.contains(&member) {

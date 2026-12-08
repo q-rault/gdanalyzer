@@ -141,6 +141,8 @@ pub struct ParsedScript {
     /// The class members each member's resolution reached: of this script
     /// (`None`), or of another one (its path).
     pub(crate) member_deps: std::collections::HashMap<NodeId, Vec<(Option<String>, NodeId)>>,
+    /// Classes whose function bodies pushed errors.
+    pub(crate) failing_bodies: std::collections::HashSet<NodeId>,
 }
 
 impl ParsedScript {
@@ -156,6 +158,7 @@ impl ParsedScript {
             nil_values: Default::default(),
             failing_members: Default::default(),
             member_deps: Default::default(),
+            failing_bodies: Default::default(),
             is_tool: false,
             has_syntax_errors: false,
             eof_line: 1,
