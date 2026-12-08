@@ -1,0 +1,58 @@
+# Every week, gdanalyzer against Godot on the projects of scripts/corpus.json
+# (scripts/differential.py --corpus): fails on any false error, an error
+# gdanalyzer reports on a line where Godot reports none. The summary also
+# counts the errors of Godot gdanalyzer finds, to follow the gap.
+name: differential
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'  # Mondays
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: '4.7.2'
+
+jobs:
+  differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: gdanalyzer
+      # The script builds gdcompile from ../gdcompile against this checkout.
+      - uses: actions/checkout@v5
+        with:
+          repository: q-rault/gdcompile
+          path: gdcompile
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gdcompile -> ../gdanalyzer/target/differential
+      - name: Install Godot
+        run: |
+          name="Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-stable/${name}.zip"
+          unzip -q godot.zip -d "$RUNNER_TEMP/godot"
+          echo "GODOT_EXE=$RUNNER_TEMP/godot/${name}" >> "$GITHUB_ENV"
+      # The corpus is pinned, and Godot's results only change with it and
+      # with Godot: both are kept between runs.
+      - uses: actions/cache@v4
+        with:
+          path: gdanalyzer-corpus
+          key: corpus-${{ hashFiles('gdanalyzer/scripts/corpus.json') }}-godot-${{ env.GODOT_VERSION }}
+          restore-keys: corpus-${{ hashFiles('gdanalyzer/scripts/corpus.json') }}-
+      - name: Compare with Godot
+        working-directory: gdanalyzer
+        run: |
+          set -o pipefail
+          python3 scripts/differential.py --corpus --fetch | tee "$RUNNER_TEMP/differential.txt"
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/differential.txt" ]; then
+            { echo '```'; head -c 60000 "$RUNNER_TEMP/differential.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi

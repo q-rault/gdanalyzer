@@ -146,11 +146,19 @@ def main() -> int:
     for project in projects:
         cached = results / f"{project_key(project, version)}.json"
         if cached.exists():
-            godot = {tuple(e) for e in json.loads(cached.read_text())}
+            saved = json.loads(cached.read_text())
+            # A project Godot could not check (a crash or a timeout) is not
+            # tried again.
+            if isinstance(saved, dict):
+                print(f"{project}: Godot failed before: {saved['failed']}")
+                continue
+            godot = {tuple(e) for e in saved}
         else:
             godot, info = run(gdcompile, project, False, args.godot)
             if godot is None:
-                print(f"{project}: Godot failed: {info.splitlines()[-1] if info else '?'}")
+                reason = info.splitlines()[-1] if info else "?"
+                print(f"{project}: Godot failed: {reason}")
+                cached.write_text(json.dumps({"failed": reason}))
                 continue
             cached.write_text(json.dumps(sorted(godot)))
         fast, info = run(gdcompile, project, True, args.godot)
