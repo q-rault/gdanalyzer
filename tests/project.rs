@@ -618,3 +618,66 @@ func f() -> void:\n\
     assert!(!out.contains("line 6:"), "{out}");
     assert!(!out.contains("line 11:"), "{out}");
 }
+
+#[test]
+fn values_computed_from_undeclared_names_cannot_be_inferred() {
+    // Godot 4.7.2: what comes from an undeclared name, or from a function
+    // whose return type isn't found, has a weak type; `:=` fails, and the
+    // variable is then a `Variant`, so `:=` from it fails too.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+func get_s() -> MissingType:\n\
+\treturn null\n\
+func f(p: float) -> void:\n\
+\tvar dist := sqrt(2.0) * Missing.X\n\
+\tvar back := dist * cos(p)\n\
+\tvar s := get_s()\n\
+\tvar ok1 := Missing is int\n\
+\tvar ok2 := [dist]\n\
+\tvar ok3 := str(Missing)\n\
+\tvar ok4 = Missing\n\
+\tprint(back, s, ok1, ok2, ok3, ok4)\n",
+    )]);
+    let out = check(&p, "res://a.gd");
+    for line in [5, 6, 7] {
+        assert!(
+            out.contains(&format!("line {line}: Cannot infer the type of")),
+            "missing line {line} in:\n{out}"
+        );
+    }
+    for line in [8, 9, 10, 11] {
+        assert!(!out.contains(&format!("line {line}: Cannot")), "{out}");
+        assert!(!out.contains(&format!("line {line}: Could not")), "{out}");
+    }
+}
+
+#[test]
+fn a_declared_type_that_is_not_found_is_a_weak_variant() {
+    // Godot 4.7.2's `bad_type`: `:=` from such a variable, parameter or
+    // function fails, but `Array[Missing]` stays an `Array`.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+var m: Missing\n\
+var arr: Array[Missing] = []\n\
+func get_m() -> Missing:\n\
+\treturn m\n\
+func f(x: Missing) -> void:\n\
+\tvar a := x\n\
+\tvar b := m\n\
+\tvar c := get_m()\n\
+\tvar d := arr\n\
+\tvar e: int = x\n\
+\tprint(a, b, c, d, e)\n",
+    )]);
+    let out = check(&p, "res://a.gd");
+    for line in [7, 8, 9] {
+        assert!(
+            out.contains(&format!("line {line}: Cannot infer the type of")),
+            "missing line {line} in:\n{out}"
+        );
+    }
+    assert!(!out.contains("line 10:"), "{out}");
+    assert!(!out.contains("line 11:"), "{out}");
+}

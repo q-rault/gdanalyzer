@@ -2240,6 +2240,56 @@ impl<'a> Analyzer<'a> {
         children.into_iter().any(|c| self.surely_not_constant(c))
     }
 
+    /// `resolve_datatype`, where a type Godot doesn't find (an error was
+    /// reported) is Godot's `bad_type`, a weak `Variant`, rather than unknown.
+    fn resolve_datatype_or_bad(&mut self, type_node: NodeId) -> DataType {
+        let errors = self.p.errors.len();
+        let t = self.resolve_datatype(type_node);
+        // `Array[Missing]` stays an `Array`: only its element type is lost.
+        let is_container = matches!(&self.node(type_node).kind, Kind::Type { container_types, .. } if !container_types.is_empty());
+        if t.unknown && !is_container && self.p.errors.len() > errors {
+            DataType {
+                kind: TypeKind::Variant,
+                type_source: TypeSource::Inferred,
+                ..Default::default()
+            }
+        } else {
+            t
+        }
+    }
+
+    /// Whether Godot gives `expr` only a weak `Variant` type, for sure: what
+    /// is computed from a name that isn't declared. Each case was checked
+    /// against Godot 4.7.2; `is`, `as`, array literals, constructors and
+    /// utility functions give a type whatever their operands.
+    fn surely_unset(&self, expr: NodeId) -> bool {
+        match &self.node(expr).kind {
+            Kind::Identifier { .. } => self.undeclared.contains(&expr),
+            Kind::BinaryOp { left, right, .. } => [left, right]
+                .into_iter()
+                .flatten()
+                .any(|o| self.surely_unset(*o)),
+            Kind::UnaryOp { operand, .. } => operand.is_some_and(|o| self.surely_unset(o)),
+            Kind::Subscript { base, .. } => base.is_some_and(|b| self.surely_unset(b)),
+            Kind::Call {
+                callee: Some(callee),
+                ..
+            } => matches!(
+                &self.node(*callee).kind,
+                Kind::Subscript { base: Some(b), is_attribute: true, .. } if self.surely_unset(*b)
+            ),
+            Kind::TernaryOp {
+                true_expr,
+                false_expr,
+                ..
+            } => [true_expr, false_expr]
+                .into_iter()
+                .flatten()
+                .any(|o| self.surely_unset(*o)),
+            _ => false,
+        }
+    }
+
     fn apply_variable_annotation(
         &mut self,
         name: &str,
@@ -3053,7 +3103,7 @@ impl<'a> Analyzer<'a> {
         let mut specified = DataType::default();
         let has_specified = a.datatype_specifier.is_some();
         if let Some(spec) = a.datatype_specifier {
-            specified = self.resolve_datatype(spec);
+            specified = self.resolve_datatype_or_bad(spec);
             ty = specified.clone();
         }
         let name = self.name(a.identifier);
@@ -3090,7 +3140,16 @@ impl<'a> Analyzer<'a> {
             if has_specified && init_constant && Self::checkable(&specified) {
                 self.update_const_expression_builtin_type(init, &specified, "assign");
             }
-            let init_type = self.dt(init);
+            let mut init_type = self.dt(init);
+            if init_type.unknown && !is_constant && self.surely_unset(init) {
+                // Godot gives it a weak `Variant`: `:=` fails, and the
+                // variable becomes a `Variant`.
+                init_type = DataType {
+                    kind: TypeKind::Variant,
+                    type_source: TypeSource::Undetected,
+                    ..Default::default()
+                };
+            }
             if init_type.unknown {
                 if !has_specified {
                     ty = DataType::unknown();
@@ -3616,7 +3675,7 @@ impl<'a> Analyzer<'a> {
             }
         } else {
             match fd.return_type {
-                Some(t) => self.resolve_datatype(t),
+                Some(t) => self.resolve_datatype_or_bad(t),
                 None => DataType {
                     kind: TypeKind::Variant,
                     ..Default::default()
