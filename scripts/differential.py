@@ -125,6 +125,8 @@ def main() -> int:
     parser.add_argument("--fetch", action="store_true", help="clone corpus repositories that are missing")
     parser.add_argument("--cache", type=Path, default=ROOT.parent / "gdanalyzer-corpus")
     parser.add_argument("--gdcompile-dir", type=Path, default=ROOT.parent / "gdcompile")
+    parser.add_argument("--list-missed", action="store_true",
+                        help="list each error only Godot reports, with its place")
     parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
     args = parser.parse_args()
@@ -142,6 +144,7 @@ def main() -> int:
     results.mkdir(parents=True, exist_ok=True)
 
     false_errors, other_message, missed = [], [], Counter()
+    missed_list = []
     totals = Counter()
     for project in projects:
         cached = results / f"{project_key(project, version)}.json"
@@ -175,8 +178,9 @@ def main() -> int:
                 other_message.append((project, error))
             else:
                 false_errors.append((project, error))
-        for error in godot - fast:
+        for error in sorted(godot - fast):
             missed[shape(error[2])] += 1
+            missed_list.append((project, error))
 
     print(f"{totals['projects']} projects, {totals['scripts']} scripts: "
           f"Godot reports {totals['godot']} errors, gdanalyzer {totals['both']} of them, "
@@ -190,6 +194,9 @@ def main() -> int:
         print(f"\nMissed, by kind ({sum(missed.values())}):")
         for message, n in missed.most_common(args.top):
             print(f"{n:6}  {message}")
+    if args.list_missed:
+        for project, (file, line, message) in missed_list:
+            print(f"missed {project.name}/{file}:{line}: {message}")
     return 1 if false_errors else 0
 
 
