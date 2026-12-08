@@ -12,6 +12,9 @@ pub enum Variant {
     NodePath(String),
     /// An untyped constant array.
     Array(Vec<Variant>),
+    /// A null `Object`, as a `preload` of a missing file gives: unlike
+    /// `Nil`, its type is `Object`.
+    NullObject,
 }
 
 impl Variant {
@@ -26,6 +29,7 @@ impl Variant {
             Variant::StringName(_) => "StringName",
             Variant::NodePath(_) => "NodePath",
             Variant::Array(_) => "Array",
+            Variant::NullObject => "Object",
         }
     }
 
@@ -41,7 +45,7 @@ impl Variant {
     /// `Variant::booleanize()`.
     pub fn booleanize(&self) -> bool {
         match self {
-            Variant::Nil => false,
+            Variant::Nil | Variant::NullObject => false,
             Variant::Bool(b) => *b,
             Variant::Int(i) => *i != 0,
             Variant::Float(f) => *f != 0.0,
@@ -53,7 +57,7 @@ impl Variant {
     /// `Variant::stringify()` for the values a literal can hold.
     pub fn stringify(&self) -> String {
         match self {
-            Variant::Nil => "<null>".into(),
+            Variant::Nil | Variant::NullObject => "<null>".into(),
             Variant::Bool(b) => b.to_string(),
             Variant::Int(i) => i.to_string(),
             Variant::Float(f) => float_to_string(*f),

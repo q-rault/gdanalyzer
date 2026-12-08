@@ -16,9 +16,13 @@ this checkout of gdanalyzer, so local changes are tested.
 Godot's results are cached (they don't change with gdanalyzer), keyed by the
 project's scripts and settings and by the Godot version.
 
+    scripts/differential.py                              # tests/godot-cases only
     scripts/differential.py ../lol-clone ../newgame      # local projects
     scripts/differential.py --corpus                     # scripts/corpus.json
     scripts/differential.py --corpus --fetch             # clone what is missing
+
+The small projects of tests/godot-cases, each one a case checked against
+Godot while porting a rule, are always included (unless --no-cases).
 
 The corpus is cloned into --cache (default ../gdanalyzer-corpus) only with
 --fetch.
@@ -41,11 +45,18 @@ ROOT = HERE.parent
 def build_gdcompile(gdcompile_dir: Path) -> Path:
     target = ROOT / "target" / "differential"
     patch = f'patch.crates-io.gdanalyzer.path="{ROOT}"'
-    subprocess.run(
-        ["cargo", "build", "--quiet", "--release", "--config", patch,
-         "--target-dir", str(target)],
-        cwd=gdcompile_dir, check=True,
-    )
+    # The patch rewrites gdcompile's Cargo.lock: put it back afterwards.
+    lock = gdcompile_dir / "Cargo.lock"
+    saved = lock.read_bytes() if lock.exists() else None
+    try:
+        subprocess.run(
+            ["cargo", "build", "--quiet", "--release", "--config", patch,
+             "--target-dir", str(target)],
+            cwd=gdcompile_dir, check=True,
+        )
+    finally:
+        if saved is not None:
+            lock.write_bytes(saved)
     return target / "release" / "gdcompile"
 
 
@@ -122,15 +133,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("projects", nargs="*", type=Path, help="local Godot projects")
     parser.add_argument("--corpus", action="store_true", help="also check scripts/corpus.json")
+    parser.add_argument("--no-cases", action="store_true", help="leave out tests/godot-cases")
     parser.add_argument("--fetch", action="store_true", help="clone corpus repositories that are missing")
     parser.add_argument("--cache", type=Path, default=ROOT.parent / "gdanalyzer-corpus")
     parser.add_argument("--gdcompile-dir", type=Path, default=ROOT.parent / "gdcompile")
+    parser.add_argument("--list-missed", action="store_true",
+                        help="list each error only Godot reports, with its place")
     parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
     args = parser.parse_args()
 
     # Nested projects included: each folder with a project.godot.
     projects = [q for p in args.projects for q in projects_of(p.resolve())]
+    if not args.no_cases:
+        projects += projects_of(ROOT / "tests" / "godot-cases")
     if args.corpus:
         projects += corpus_projects(args.cache, args.fetch)
     if not projects:
@@ -142,6 +158,7 @@ def main() -> int:
     results.mkdir(parents=True, exist_ok=True)
 
     false_errors, other_message, missed = [], [], Counter()
+    missed_list = []
     totals = Counter()
     for project in projects:
         cached = results / f"{project_key(project, version)}.json"
@@ -175,8 +192,9 @@ def main() -> int:
                 other_message.append((project, error))
             else:
                 false_errors.append((project, error))
-        for error in godot - fast:
+        for error in sorted(godot - fast):
             missed[shape(error[2])] += 1
+            missed_list.append((project, error))
 
     print(f"{totals['projects']} projects, {totals['scripts']} scripts: "
           f"Godot reports {totals['godot']} errors, gdanalyzer {totals['both']} of them, "
@@ -190,6 +208,9 @@ def main() -> int:
         print(f"\nMissed, by kind ({sum(missed.values())}):")
         for message, n in missed.most_common(args.top):
             print(f"{n:6}  {message}")
+    if args.list_missed:
+        for project, (file, line, message) in missed_list:
+            print(f"missed {project.name}/{file}:{line}: {message}")
     return 1 if false_errors else 0
 
 

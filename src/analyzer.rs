@@ -164,6 +164,11 @@ struct Hit {
     /// For a constant holding a script (`preload("a.gd")`), the script's
     /// meta type, whatever the constant's declared type.
     script_value: Option<DataType>,
+    /// A constant whose value is `null` in Godot though its type isn't
+    /// `Nil` (`ParsedScript::nil_values`).
+    nil_value: bool,
+    /// For a member of another script: that script and the member's node.
+    external: Option<(Rc<ParsedScript>, NodeId)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -196,6 +201,10 @@ pub struct Analyzer<'a> {
     /// Constant expressions whose value the port doesn't hold, only the
     /// type (`Color.RED`): constant for checks, never folded.
     opaque_constants: HashSet<NodeId>,
+    /// A class's inheritance failed with an error: Godot analyzes no further.
+    inheritance_failed: bool,
+    /// Identifiers reported as not declared.
+    undeclared: HashSet<NodeId>,
     /// The type Godot gives a function without a return type once its body
     /// is resolved (`decide_suite_type`), for this script's functions.
     inferred_returns: HashMap<NodeId, DataType>,
@@ -205,6 +214,15 @@ pub struct Analyzer<'a> {
     /// Members resolved from a lambda's body, which Godot resolves after
     /// the member holding the lambda: no cyclic reference through it.
     from_lambda_body: bool,
+    /// Class members being resolved, with the error count when each began.
+    member_stack: Vec<(NodeId, usize)>,
+    /// Members of other scripts resolved so far: Godot shares their parser
+    /// for the whole analysis, so it resolves each once.
+    external_resolved: HashSet<(String, NodeId)>,
+    /// Classes of other scripts whose interface, or body, was resolved as
+    /// the base of a class here.
+    external_interfaces: HashSet<(String, NodeId)>,
+    external_bodies: HashSet<(String, NodeId)>,
     /// How many lambda bodies are being resolved.
     lambda_body_depth: usize,
     /// The enum values whose custom value is being reduced.
@@ -282,11 +300,16 @@ fn variant_type_of(v: &Variant) -> VariantType {
         Variant::StringName(_) => VariantType::StringName,
         Variant::NodePath(_) => VariantType::NodePath,
         Variant::Array(_) => VariantType::Array,
+        Variant::NullObject => VariantType::Object,
     }
 }
 
 /// `type_from_variant` for the values the port can hold.
 fn type_from_variant(v: &Variant) -> DataType {
+    if *v == Variant::NullObject {
+        // No class to type it with: unset.
+        return DataType::default();
+    }
     let mut t = DataType::builtin(variant_type_of(v), TypeSource::AnnotatedExplicit);
     t.is_constant = true;
     t
@@ -482,10 +505,16 @@ impl<'a> Analyzer<'a> {
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
             opaque_constants: HashSet::new(),
+            inheritance_failed: false,
+            undeclared: HashSet::new(),
             inferred_returns: HashMap::new(),
             member_source: None,
             from_lambda_body: false,
             lambda_body_depth: 0,
+            member_stack: Vec::new(),
+            external_resolved: HashSet::new(),
+            external_interfaces: HashSet::new(),
+            external_bodies: HashSet::new(),
             resolving_enum_values: HashSet::new(),
             current_enum: None,
             current_enum_index: 0,
@@ -506,6 +535,10 @@ impl<'a> Analyzer<'a> {
         let Some(head) = self.p.head else { return };
         self.collect_owners(head);
         self.resolve_class_inheritance_recursive(head);
+        if self.inheritance_failed {
+            // `analyze` stops when `resolve_inheritance` fails.
+            return;
+        }
         self.resolve_class(head);
     }
 
@@ -668,7 +701,14 @@ impl<'a> Analyzer<'a> {
     }
 
     fn resolve_class_inheritance_recursive(&mut self, class: NodeId) {
+        let failed_before = std::mem::take(&mut self.inheritance_failed);
         self.resolve_class_inheritance(class);
+        let failed = self.inheritance_failed;
+        self.inheritance_failed |= failed_before;
+        if failed {
+            // Godot returns before the inner classes.
+            return;
+        }
         let members = self.p.tree.class(class).members.clone();
         for m in members {
             if m.kind == MemberKind::Class {
@@ -729,13 +769,17 @@ impl<'a> Analyzer<'a> {
         let base = if !extends_used {
             DataType::native("RefCounted", TypeSource::AnnotatedInferred)
         } else {
-            self.resolve_extends(class, &extends, &extends_path)
+            let errors = self.p.errors.len();
+            let base = self.resolve_extends(class, &extends, &extends_path);
+            self.inheritance_failed |= self.p.errors.len() > errors;
+            base
         };
         if base.kind == TypeKind::Class
             && let Some(base_ref) = self.class_ref(&base)
             && self.inherits_from(&base_ref, class)
         {
             self.push_error("Cyclic inheritance.", class);
+            self.inheritance_failed = true;
             self.p.tree.class_mut(class).base_type = DataType::unknown();
         } else {
             class_type.native_type = if base.unknown {
@@ -788,6 +832,17 @@ impl<'a> Analyzer<'a> {
         if !extends_path.is_empty() {
             let path = crate::project::resolve_path(&self.p.script_path, extends_path);
             base = self.script_head_type(&path);
+            if base.unknown
+                && self
+                    .project
+                    .is_some_and(|p| p.is_on_disk() && !p.exists(&path))
+            {
+                self.push_error(
+                    format!("Could not resolve super class path \"{path}\"."),
+                    class,
+                );
+                return DataType::unknown();
+            }
             self.warn_missing_tool(class, &path);
         } else {
             let Some(&id) = extends.first() else {
@@ -991,6 +1046,8 @@ impl<'a> Analyzer<'a> {
                     is_static: true,
                     local_node: c.script.is_none().then_some(c.id),
                     script_value: None,
+                    nil_value: false,
+                    external: None,
                 }));
             }
             if let Some(m) = data.get_member(name).cloned() {
@@ -1052,12 +1109,15 @@ impl<'a> Analyzer<'a> {
                 is_static: true,
                 local_node: Some(m.node),
                 script_value: None,
+                nil_value: false,
+                external: None,
             };
         }
         let tree = self.tree_of(c);
         let node = &tree[m.node];
         let mut value = None;
         let mut script_value = None;
+        let mut nil_value = false;
         let mut is_static = false;
         let datatype = match m.kind {
             MemberKind::Variable => {
@@ -1073,8 +1133,17 @@ impl<'a> Analyzer<'a> {
                     _ => None,
                 };
                 if let Some(i) = init {
+                    let nil_values = match &c.script {
+                        Some(s) => &s.nil_values,
+                        None => &self.p.nil_values,
+                    };
+                    nil_value = nil_values.contains(&i);
                     if tree[i].is_constant {
                         value = Some(tree[i].reduced_value.clone());
+                    } else if nil_value {
+                        // `reduce_identifier` takes the initializer's
+                        // reduced value, never set: `null`.
+                        value = Some(Variant::Nil);
                     }
                     let it = &tree[i].datatype;
                     if it.kind == TypeKind::Class && it.is_meta_type && !it.unknown {
@@ -1144,6 +1213,8 @@ impl<'a> Analyzer<'a> {
             is_static,
             local_node: local.then_some(m.node),
             script_value,
+            nil_value,
+            external: c.script.clone().map(|s| (s, m.node)),
         }
     }
 
@@ -1179,6 +1250,8 @@ impl<'a> Analyzer<'a> {
                         is_static: true,
                         local_node: None,
                         script_value: None,
+                        nil_value: false,
+                        external: None,
                     }));
                 }
                 let member = data.get_member(member_name).cloned();
@@ -1237,6 +1310,8 @@ impl<'a> Analyzer<'a> {
                     is_static: true,
                     local_node: None,
                     script_value: None,
+                    nil_value: false,
+                    external: None,
                 }));
             }
             return self.lookup_native(&base.native_type, name);
@@ -1257,6 +1332,8 @@ impl<'a> Analyzer<'a> {
                 is_static: false,
                 local_node: None,
                 script_value: None,
+                nil_value: false,
+                external: None,
             }))
         };
         if let Some(owner) =
@@ -1322,6 +1399,8 @@ impl<'a> Analyzer<'a> {
                 is_static: false,
                 local_node: None,
                 script_value: None,
+                nil_value: false,
+                external: None,
             }));
         }
         Lookup::NotFound
@@ -1374,6 +1453,7 @@ impl<'a> Analyzer<'a> {
         let prev_function = self.current_function.take();
 
         self.resolve_class_inheritance(class);
+        self.resolve_external_base(class, false);
 
         let members = self.p.tree.class(class).members.clone();
         for m in &members {
@@ -1411,6 +1491,7 @@ impl<'a> Analyzer<'a> {
             match m.kind {
                 MemberKind::Variable | MemberKind::Constant => self.resolve_member(m.node),
                 MemberKind::Function => self.resolve_function_signature(m.node),
+                MemberKind::Signal => self.resolve_signal_parameters(m.node),
                 MemberKind::Enum => self.resolve_enum(m.node),
                 MemberKind::EnumValue => {
                     if let Some(e) = m.enum_value.as_ref().and_then(|v| v.parent_enum) {
@@ -1420,6 +1501,11 @@ impl<'a> Analyzer<'a> {
                 _ => {}
             }
         }
+        // Godot resolves every interface before any body: inner classes'
+        // bases included.
+        self.resolve_inner_external_bases(class);
+        self.resolve_external_base(class, true);
+        let body_errors = self.p.errors.len();
         for m in &members {
             match m.kind {
                 MemberKind::Function => self.resolve_function_body(m.node),
@@ -1455,6 +1541,9 @@ impl<'a> Analyzer<'a> {
                 }
                 _ => {}
             }
+        }
+        if self.p.errors.len() > body_errors {
+            self.p.failing_bodies.insert(class);
         }
         for m in &members {
             if m.kind == MemberKind::Class {
@@ -1833,6 +1922,224 @@ impl<'a> Analyzer<'a> {
 
     /// Resolves a member variable or constant, on first use or in order.
     fn resolve_member(&mut self, node: NodeId) {
+        let tracked = self.begin_member_resolution(node, self.resolved.contains(&node));
+        self.resolve_member_inner(node);
+        if tracked {
+            self.end_member_resolution();
+        }
+    }
+
+    /// Notes the class member `node` reached from the member being resolved,
+    /// and starts tracking its own resolution unless it is resolved (or
+    /// being resolved) already. Returns whether it started.
+    fn begin_member_resolution(&mut self, node: NodeId, resolved: bool) -> bool {
+        if !self.owner_class.contains_key(&node) {
+            return false;
+        }
+        if let Some(&(top, _)) = self.member_stack.last()
+            && top != node
+        {
+            self.p
+                .member_deps
+                .entry(top)
+                .or_default()
+                .push((None, node));
+        }
+        if resolved || self.resolving.contains(&node) {
+            return false;
+        }
+        self.member_stack.push((node, self.p.errors.len()));
+        true
+    }
+
+    fn end_member_resolution(&mut self) {
+        if let Some((node, errors)) = self.member_stack.pop()
+            && self.p.errors.len() > errors
+        {
+            self.p.failing_members.insert(node);
+        }
+    }
+
+    /// `resolve_class_member` on a member of another script, which Godot
+    /// resolves in that script's parser, shared for the whole analysis: the
+    /// first time, an error there is reported here too.
+    fn external_member(
+        &mut self,
+        script: &Rc<ParsedScript>,
+        member: NodeId,
+        name: &str,
+        source: NodeId,
+    ) {
+        let path = script.script_path.clone();
+        if let Some(&(top, _)) = self.member_stack.last() {
+            self.p
+                .member_deps
+                .entry(top)
+                .or_default()
+                .push((Some(path.clone()), member));
+        }
+        if self.external_resolved.contains(&(path.clone(), member)) {
+            return;
+        }
+        let fails = self.member_fails(script, member, &mut HashSet::new());
+        self.mark_external_resolved(script, member);
+        if fails {
+            self.push_error(
+                format!("Could not resolve external class member \"{name}\"."),
+                source,
+            );
+        }
+    }
+
+    /// `resolve_class_interface`, then `resolve_class_body`, on a base of
+    /// `class` in another script: Godot resolves it in that script's shared
+    /// parser, and reports here when that pushes errors there.
+    fn resolve_external_base(&mut self, class: NodeId, body: bool) {
+        let base = self.p.tree.class(class).base_type.clone();
+        let Some(ClassRef {
+            script: Some(script),
+            id,
+        }) = self.class_ref(&base)
+        else {
+            return;
+        };
+        let fails = if body {
+            self.external_body_fails(&script, id)
+        } else {
+            self.external_interface_fails(&script, id)
+        };
+        if fails {
+            let fqcn = script.tree.class(id).fqcn.clone();
+            self.push_error(format!("Could not resolve class \"{fqcn}\"."), class);
+        }
+    }
+
+    /// `resolve_class_member` on a signal: its parameters' types.
+    fn resolve_signal_parameters(&mut self, signal: NodeId) {
+        let Kind::Signal { parameters, .. } = &self.node(signal).kind else {
+            return;
+        };
+        for param in parameters.clone() {
+            if let Some(spec) = self.assignable(param).and_then(|a| a.datatype_specifier) {
+                let t = self.resolve_datatype(spec);
+                self.set_dt(param, Self::type_from_metatype(&t));
+            }
+        }
+    }
+
+    fn resolve_inner_external_bases(&mut self, class: NodeId) {
+        let members = self.p.tree.class(class).members.clone();
+        for m in members {
+            if m.kind == MemberKind::Class {
+                self.resolve_external_base(m.node, false);
+                self.resolve_inner_external_bases(m.node);
+            }
+        }
+    }
+
+    /// Resolves the interface of `class` of `script` (its base's first),
+    /// unless done already: whether that pushes errors.
+    fn external_interface_fails(&mut self, script: &Rc<ParsedScript>, class: NodeId) -> bool {
+        if !self
+            .external_interfaces
+            .insert((script.script_path.clone(), class))
+        {
+            return false;
+        }
+        let data = script.tree.class(class);
+        let mut fails = match self.class_ref(&data.base_type) {
+            Some(ClassRef {
+                script: Some(base_script),
+                id,
+            }) => self.external_interface_fails(&base_script, id),
+            _ => false,
+        };
+        for m in &data.members {
+            if !matches!(
+                m.kind,
+                MemberKind::Variable | MemberKind::Constant | MemberKind::Function
+            ) {
+                continue;
+            }
+            let key = (script.script_path.clone(), m.node);
+            if !self.external_resolved.contains(&key)
+                && self.member_fails(script, m.node, &mut HashSet::new())
+            {
+                fails = true;
+            }
+            self.mark_external_resolved(script, m.node);
+        }
+        fails
+    }
+
+    /// Resolves the function bodies of `class` of `script` (its base's
+    /// first), unless done already: whether that pushes errors.
+    fn external_body_fails(&mut self, script: &Rc<ParsedScript>, class: NodeId) -> bool {
+        if !self
+            .external_bodies
+            .insert((script.script_path.clone(), class))
+        {
+            return false;
+        }
+        let base = script.tree.class(class).base_type.clone();
+        let base_fails = match self.class_ref(&base) {
+            Some(ClassRef {
+                script: Some(base_script),
+                id,
+            }) => self.external_body_fails(&base_script, id),
+            _ => false,
+        };
+        base_fails || script.failing_bodies.contains(&class)
+    }
+
+    /// Whether resolving `member` of `script` from scratch pushes errors.
+    fn member_fails(
+        &self,
+        script: &ParsedScript,
+        member: NodeId,
+        visited: &mut HashSet<(String, NodeId)>,
+    ) -> bool {
+        let key = (script.script_path.clone(), member);
+        if self.external_resolved.contains(&key) || !visited.insert(key) {
+            return false;
+        }
+        if script.failing_members.contains(&member) {
+            return true;
+        }
+        let Some(deps) = script.member_deps.get(&member) else {
+            return false;
+        };
+        deps.iter().any(|(path, dep)| match path {
+            None => self.member_fails(script, *dep, visited),
+            Some(path) => self
+                .project
+                .and_then(|p| p.analyzed(path))
+                .is_some_and(|other| self.member_fails(&other, *dep, visited)),
+        })
+    }
+
+    /// Marks `member` and what its resolution reaches as resolved.
+    fn mark_external_resolved(&mut self, script: &ParsedScript, member: NodeId) {
+        if !self
+            .external_resolved
+            .insert((script.script_path.clone(), member))
+        {
+            return;
+        }
+        let deps = script.member_deps.get(&member).cloned().unwrap_or_default();
+        for (path, dep) in deps {
+            match path {
+                None => self.mark_external_resolved(script, dep),
+                Some(path) => {
+                    if let Some(other) = self.project.and_then(|p| p.analyzed(&path)) {
+                        self.mark_external_resolved(&other, dep);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_member_inner(&mut self, node: NodeId) {
         if self.resolved.contains(&node) {
             return;
         }
@@ -2140,6 +2447,9 @@ impl<'a> Analyzer<'a> {
         if self.node(expr).is_constant {
             return Some(self.node(expr).reduced_value.clone());
         }
+        if let Some(Some(v)) = self.null_object_operation(expr) {
+            return Some(v);
+        }
         let Kind::Array { elements } = &self.node(expr).kind else {
             return None;
         };
@@ -2151,6 +2461,81 @@ impl<'a> Analyzer<'a> {
             .map(|e| self.array_reduced_value(*e))
             .collect::<Option<Vec<_>>>()?;
         Some(Variant::Array(values))
+    }
+
+    /// `make_call_reduced_value` on a builtin constructor whose arguments
+    /// all reduce: a constant Godot builds, though the port doesn't.
+    fn reduced_construction(&self, expr: NodeId) -> bool {
+        let Kind::Call {
+            arguments,
+            function_name,
+            ..
+        } = &self.node(expr).kind
+        else {
+            return false;
+        };
+        let t = self.dt(expr);
+        t.kind == TypeKind::Builtin
+            && !t.unknown
+            && t.builtin_type.name() == function_name
+            && arguments.iter().all(|&a| {
+                self.array_reduced_value(a).is_some()
+                    || self.opaque_constants.contains(&a)
+                    || self.reduced_construction(a)
+            })
+    }
+
+    /// `make_binary_op_reduced_value` on a constant null object, which only
+    /// compares with `null` or an object, or is tested as a boolean: `None` when `expr` isn't such an
+    /// operation, `Some(None)` when Godot's evaluation fails.
+    fn null_object_operation(&self, expr: NodeId) -> Option<Option<Variant>> {
+        let Kind::BinaryOp {
+            operation,
+            left: Some(l),
+            right: Some(r),
+        } = self.node(expr).kind
+        else {
+            return None;
+        };
+        let lv = self.array_reduced_value(l)?;
+        let Some(rv) = self.array_reduced_value(r) else {
+            // A constant whose value the port doesn't hold (`Vector2(1, 2)`):
+            // its type tells whether it can hold an object.
+            let rt = self.dt(r);
+            let opaque = self.node(r).is_constant
+                || self.opaque_constants.contains(&r)
+                || self.reduced_construction(r);
+            let container = matches!(
+                rt.builtin_type,
+                VariantType::Array | VariantType::Dictionary
+            );
+            return (operation == BinaryOp::ContentTest
+                && lv == Variant::NullObject
+                && opaque
+                && !rt.unknown
+                && rt.kind == TypeKind::Builtin
+                && !container)
+                .then_some(None);
+        };
+        if lv != Variant::NullObject && rv != Variant::NullObject {
+            return None;
+        }
+        let nullish = |v: &Variant| matches!(v, Variant::Nil | Variant::NullObject);
+        Some(match operation {
+            BinaryOp::CompEqual if nullish(&lv) && nullish(&rv) => Some(Variant::Bool(true)),
+            BinaryOp::CompNotEqual if nullish(&lv) && nullish(&rv) => Some(Variant::Bool(false)),
+            BinaryOp::LogicAnd => Some(Variant::Bool(lv.booleanize() && rv.booleanize())),
+            BinaryOp::LogicOr => Some(Variant::Bool(lv.booleanize() || rv.booleanize())),
+            // An object is only looked for in an array (or a dictionary, whose
+            // value the port doesn't hold), and contains nothing.
+            BinaryOp::ContentTest => match &rv {
+                Variant::Array(items) if lv == Variant::NullObject => {
+                    Some(Variant::Bool(items.iter().any(nullish)))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     /// `resolve_annotation`, for the constant check only: an argument is
@@ -2182,7 +2567,11 @@ impl<'a> Analyzer<'a> {
     /// it reads a variable, a parameter or an iterator. Other expressions
     /// (calls, built-in constants) may be constant in Godot.
     fn surely_not_constant(&mut self, expr: NodeId) -> bool {
+        if self.null_object_operation(expr) == Some(None) {
+            return true;
+        }
         let children: Vec<NodeId> = match self.node(expr).kind.clone() {
+            Kind::Identifier { .. } if self.undeclared.contains(&expr) => return true,
             Kind::Identifier {
                 source:
                     IdentifierSource::MemberVariable
@@ -2209,6 +2598,8 @@ impl<'a> Analyzer<'a> {
                 };
             }
             Kind::BinaryOp { left, right, .. } => [left, right].into_iter().flatten().collect(),
+            // Constant only when its base and its index are.
+            Kind::Subscript { base, index, .. } => [base, index].into_iter().flatten().collect(),
             Kind::UnaryOp { operand, .. } => operand.into_iter().collect(),
             Kind::TernaryOp {
                 condition,
@@ -2221,6 +2612,56 @@ impl<'a> Analyzer<'a> {
             _ => return false,
         };
         children.into_iter().any(|c| self.surely_not_constant(c))
+    }
+
+    /// `resolve_datatype`, where a type Godot doesn't find (an error was
+    /// reported) is Godot's `bad_type`, a weak `Variant`, rather than unknown.
+    fn resolve_datatype_or_bad(&mut self, type_node: NodeId) -> DataType {
+        let errors = self.p.errors.len();
+        let t = self.resolve_datatype(type_node);
+        // `Array[Missing]` stays an `Array`: only its element type is lost.
+        let is_container = matches!(&self.node(type_node).kind, Kind::Type { container_types, .. } if !container_types.is_empty());
+        if t.unknown && !is_container && self.p.errors.len() > errors {
+            DataType {
+                kind: TypeKind::Variant,
+                type_source: TypeSource::Inferred,
+                ..Default::default()
+            }
+        } else {
+            t
+        }
+    }
+
+    /// Whether Godot gives `expr` only a weak `Variant` type, for sure: what
+    /// is computed from a name that isn't declared. Each case was checked
+    /// against Godot 4.7.2; `is`, `as`, array literals, constructors and
+    /// utility functions give a type whatever their operands.
+    fn surely_unset(&self, expr: NodeId) -> bool {
+        match &self.node(expr).kind {
+            Kind::Identifier { .. } => self.undeclared.contains(&expr),
+            Kind::BinaryOp { left, right, .. } => [left, right]
+                .into_iter()
+                .flatten()
+                .any(|o| self.surely_unset(*o)),
+            Kind::UnaryOp { operand, .. } => operand.is_some_and(|o| self.surely_unset(o)),
+            Kind::Subscript { base, .. } => base.is_some_and(|b| self.surely_unset(b)),
+            Kind::Call {
+                callee: Some(callee),
+                ..
+            } => matches!(
+                &self.node(*callee).kind,
+                Kind::Subscript { base: Some(b), is_attribute: true, .. } if self.surely_unset(*b)
+            ),
+            Kind::TernaryOp {
+                true_expr,
+                false_expr,
+                ..
+            } => [true_expr, false_expr]
+                .into_iter()
+                .flatten()
+                .any(|o| self.surely_unset(*o)),
+            _ => false,
+        }
     }
 
     fn apply_variable_annotation(
@@ -2722,9 +3163,18 @@ impl<'a> Analyzer<'a> {
                 return DataType::unknown();
             }
             for (i, c) in containers.iter().enumerate() {
+                let errors = self.p.errors.len();
                 let mut t = self.resolve_datatype(*c);
                 if t.unknown {
+                    if self.p.errors.len() > errors {
+                        // A type not found is a Variant (`bad_type`): no
+                        // element type, the error being reported.
+                        continue;
+                    }
                     return DataType::unknown();
+                }
+                if t.kind == TypeKind::Variant {
+                    continue;
                 }
                 // Enum element types are values, not constants.
                 t.is_constant = false;
@@ -3036,7 +3486,7 @@ impl<'a> Analyzer<'a> {
         let mut specified = DataType::default();
         let has_specified = a.datatype_specifier.is_some();
         if let Some(spec) = a.datatype_specifier {
-            specified = self.resolve_datatype(spec);
+            specified = self.resolve_datatype_or_bad(spec);
             ty = specified.clone();
         }
         let name = self.name(a.identifier);
@@ -3064,6 +3514,7 @@ impl<'a> Analyzer<'a> {
             let init_constant =
                 self.node(init).is_constant || self.opaque_constants.contains(&init);
             if is_constant && !init_constant && self.surely_not_constant(init) {
+                self.p.nil_values.insert(init);
                 self.push_error(
                     format!("Assigned value for {kind} \"{name}\" isn't a constant expression."),
                     init,
@@ -3072,7 +3523,16 @@ impl<'a> Analyzer<'a> {
             if has_specified && init_constant && Self::checkable(&specified) {
                 self.update_const_expression_builtin_type(init, &specified, "assign");
             }
-            let init_type = self.dt(init);
+            let mut init_type = self.dt(init);
+            if init_type.unknown && !is_constant && self.surely_unset(init) {
+                // Godot gives it a weak `Variant`: `:=` fails, and the
+                // variable becomes a `Variant`.
+                init_type = DataType {
+                    kind: TypeKind::Variant,
+                    type_source: TypeSource::Undetected,
+                    ..Default::default()
+                };
+            }
             if init_type.unknown {
                 if !has_specified {
                     ty = DataType::unknown();
@@ -3323,6 +3783,14 @@ impl<'a> Analyzer<'a> {
                 vec![usage.to_string(), i.to_string(), ty.to_string()],
             );
         }
+        if value == Variant::NullObject {
+            // `Variant::construct` of a builtin type from an object fails.
+            self.push_error(
+                format!("Failed to convert a value of type \"{value_type}\" to \"{ty}\"."),
+                expr,
+            );
+            return;
+        }
         if value_type.builtin_type == ty.builtin_type {
             self.set_dt(expr, ty.clone());
             return;
@@ -3517,6 +3985,15 @@ impl<'a> Analyzer<'a> {
     }
 
     fn resolve_function_signature(&mut self, f: NodeId) {
+        let resolved = self.p.tree.function(f).resolved_signature;
+        let tracked = self.begin_member_resolution(f, resolved);
+        self.resolve_function_signature_inner(f);
+        if tracked {
+            self.end_member_resolution();
+        }
+    }
+
+    fn resolve_function_signature_inner(&mut self, f: NodeId) {
         if self.p.tree.function(f).resolved_signature {
             return;
         }
@@ -3598,7 +4075,7 @@ impl<'a> Analyzer<'a> {
             }
         } else {
             match fd.return_type {
-                Some(t) => self.resolve_datatype(t),
+                Some(t) => self.resolve_datatype_or_bad(t),
                 None => DataType {
                     kind: TypeKind::Variant,
                     ..Default::default()
@@ -4023,7 +4500,7 @@ impl<'a> Analyzer<'a> {
                 if let Some(v) = variable {
                     let mut t = variable_type.clone();
                     if let Some(spec) = datatype_specifier {
-                        let specified = self.resolve_datatype(spec);
+                        let specified = self.resolve_datatype_or_bad(spec);
                         t = self.check_for_variable(list, &variable_type, &specified, spec);
                     }
                     self.set_dt(v, t);
@@ -4509,6 +4986,18 @@ impl<'a> Analyzer<'a> {
                 .is_some_and(|project| project.is_on_disk() && !project.exists(&resolved))
         {
             self.push_error(format!("Preload file \"{resolved}\" does not exist."), p);
+            // Godot goes on with no resource: a null object, constant, whose
+            // type `type_from_variant` leaves unset, so a weak Variant once
+            // `reduce_expression` ends.
+            self.p.tree[expr].is_constant = true;
+            self.p.tree[expr].reduced_value = Variant::NullObject;
+            self.set_dt(
+                expr,
+                DataType {
+                    kind: TypeKind::Variant,
+                    ..Default::default()
+                },
+            );
             return;
         }
         if resolved.ends_with(".gd") && (self.project.is_some() || resolved == self.p.script_path) {
@@ -4693,7 +5182,16 @@ impl<'a> Analyzer<'a> {
             let t = match self.singleton_script(&name) {
                 Some(path) => {
                     let head = self.script_head_type(&path);
-                    if head.unknown {
+                    if head.unknown
+                        && self
+                            .project
+                            .is_some_and(|p| p.is_on_disk() && !p.exists(&path))
+                    {
+                        // No script to type it from: "at least a Node".
+                        let mut t = DataType::native("Node", TypeSource::AnnotatedExplicit);
+                        t.is_constant = true;
+                        t
+                    } else if head.unknown {
                         head
                     } else {
                         let mut t = Self::type_from_metatype(&head);
@@ -4764,6 +5262,7 @@ impl<'a> Analyzer<'a> {
             format!("Identifier \"{name}\" not declared in the current scope."),
             id,
         );
+        self.undeclared.insert(id);
         self.set_dt(id, DataType::unknown());
     }
 
@@ -4786,6 +5285,9 @@ impl<'a> Analyzer<'a> {
                 return true;
             }
         };
+        if let Some((script, member)) = &hit.external {
+            self.external_member(script, *member, name, id);
+        }
         self.apply_hit(id, &hit);
         // Instance members from a static context.
         let source_type = match hit.kind {
@@ -4858,6 +5360,9 @@ impl<'a> Analyzer<'a> {
                         Some(v) => {
                             self.p.tree[id].is_constant = true;
                             self.p.tree[id].reduced_value = v.clone();
+                            if hit.nil_value {
+                                self.p.nil_values.insert(id);
+                            }
                         }
                         None => t.unknown = true,
                     }
@@ -4935,7 +5440,13 @@ impl<'a> Analyzer<'a> {
         {
             self.warn(expr, "INTEGER_DIVISION", vec![]);
         }
-        if self.node(l).is_constant && self.node(r).is_constant {
+        // An object is a shared value: Godot doesn't fold it here.
+        let shared = |v: &Variant| *v == Variant::NullObject;
+        if self.node(l).is_constant
+            && self.node(r).is_constant
+            && !shared(&self.node(l).reduced_value)
+            && !shared(&self.node(r).reduced_value)
+        {
             let (lv, rv) = (
                 self.node(l).reduced_value.clone(),
                 self.node(r).reduced_value.clone(),
@@ -4955,8 +5466,10 @@ impl<'a> Analyzer<'a> {
                         ),
                         expr,
                     );
+                    // `type_from_variant` of the failed result: `null`.
                     self.p.tree[expr].is_constant = true;
-                    self.set_dt(expr, DataType::unknown());
+                    self.p.tree[expr].reduced_value = Variant::Nil;
+                    self.set_dt(expr, type_from_variant(&Variant::Nil));
                 }
                 Eval::Unsupported => self.set_dt(expr, DataType::unknown()),
             }
@@ -5708,9 +6221,12 @@ impl<'a> Analyzer<'a> {
                         return SigLookup::Error;
                     }
                     let mut in_cycle = false;
-                    if c.script.is_none() {
-                        in_cycle = self.function_cycle(m.node, function_name, call);
-                        self.resolve_function_signature(m.node);
+                    match &c.script {
+                        None => {
+                            in_cycle = self.function_cycle(m.node, function_name, call);
+                            self.resolve_function_signature(m.node);
+                        }
+                        Some(script) => self.external_member(script, m.node, function_name, call),
                     }
                     let tree = self.tree_of(&c);
                     let f = tree.function(m.node);
@@ -5945,6 +6461,59 @@ impl<'a> Analyzer<'a> {
         false
     }
 
+    /// `Variant::construct` on constant arguments, for the one case the
+    /// port can decide without the values: a typed constant holding `null`
+    /// (its initializer failed), where no constructor of that many
+    /// arguments takes `null` (`Variant` or `Object`) at its place.
+    fn construct_with_nil_constants(
+        &mut self,
+        call: NodeId,
+        builtin: VariantType,
+        function_name: &str,
+        arguments: &[NodeId],
+        types: &[DataType],
+    ) {
+        let nil_at: Vec<usize> = (0..arguments.len())
+            .filter(|&i| {
+                let t = &types[i];
+                self.p.nil_values.contains(&arguments[i])
+                    && !t.unknown
+                    && t.kind == TypeKind::Builtin
+                    && t.builtin_type != VariantType::Nil
+                    && !t.is_meta_type
+            })
+            .collect();
+        if nil_at.is_empty() {
+            return;
+        }
+        let Some(info) = self.e.builtins.get(builtin.name()) else {
+            return;
+        };
+        let takes_nil = |name: &str| !matches!(VariantType::from_name(name), Some(t) if t != VariantType::Object && t != VariantType::Nil);
+        let fails = info
+            .constructors
+            .iter()
+            .filter(|c| c.len() == arguments.len())
+            .all(|c| nil_at.iter().any(|&i| !takes_nil(&c[i])));
+        if !fails {
+            return;
+        }
+        let signature: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+        let callee = match &self.node(call).kind {
+            Kind::Call {
+                callee: Some(c), ..
+            } => *c,
+            _ => call,
+        };
+        self.push_error(
+            format!(
+                "No constructor of \"{function_name}\" matches the signature \"{function_name}({})\".",
+                signature.join(", ")
+            ),
+            callee,
+        );
+    }
+
     fn reduce_builtin_constructor(
         &mut self,
         call: NodeId,
@@ -5955,6 +6524,9 @@ impl<'a> Analyzer<'a> {
     ) -> DataType {
         let call_type = DataType::builtin(builtin, TypeSource::AnnotatedExplicit);
         let types: Vec<DataType> = arguments.iter().map(|a| self.dt(*a)).collect();
+        if all_constant && !is_type_shared(builtin) {
+            self.construct_with_nil_constants(call, builtin, function_name, arguments, &types);
+        }
         if all_constant || types.iter().any(|t| t.unknown || !Self::checkable(t)) {
             // Godot constructs constant values while analyzing: not ported.
             return call_type;
@@ -6749,11 +7321,17 @@ impl<'a> Analyzer<'a> {
         let bt = bt.clone();
         match self.lookup_in_class(&bt, name, true) {
             Lookup::Found(hit) => {
+                if let Some((script, member)) = &hit.external {
+                    self.external_member(script, *member, name, attr);
+                }
                 self.apply_hit(attr, &hit);
                 let t = self.dt(attr);
                 if self.node(attr).is_constant {
                     self.p.tree[expr].is_constant = true;
                     self.p.tree[expr].reduced_value = self.node(attr).reduced_value.clone();
+                    if self.p.nil_values.contains(&attr) {
+                        self.p.nil_values.insert(expr);
+                    }
                     if self.enum_refs.contains(&attr) {
                         self.enum_refs.insert(expr);
                     }

@@ -472,9 +472,34 @@ fn a_missing_preload_is_reported_in_a_project_on_disk() {
         "extends Node\nconst A = preload(\"nope.gd\")\nconst B = preload(\"here.gd\")\n",
     )
     .unwrap();
+    // The failed preload is a constant null object: a typed constant keeps
+    // its type, an untyped one is a Variant, and neither is reported again.
+    std::fs::write(
+        root.join("b.gd"),
+        "extends Node\n\
+const S: Script = preload(\"res://gone.gd\")\n\
+const U = preload(\"res://gone.gd\")\n\
+func f() -> void:\n\
+\tvar a := S.foo()\n\
+\tvar b := S.new()\n\
+\tvar c := U.foo()\n\
+\tvar d = U.foo()\n\
+\tprint(a, b, c, d)\n",
+    )
+    .unwrap();
     let p = gdanalyzer::project::Project::open(&root);
     let out = p.check_like_godot_tests("res://sub/a.gd").unwrap();
+    let out_b = p.check_like_godot_tests("res://b.gd").unwrap();
     std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        out_b,
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Preload file \"res://gone.gd\" does not exist.\n\
+>> ERROR at line 3: Preload file \"res://gone.gd\" does not exist.\n\
+>> ERROR at line 5: Cannot infer the type of \"a\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 6: Cannot infer the type of \"b\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 7: Cannot infer the type of \"c\" variable because the value doesn't have a set type.\n"
+    );
     assert!(
         out.contains(">> ERROR at line 2: Preload file \"res://sub/nope.gd\" does not exist."),
         "{out}"
@@ -486,6 +511,84 @@ fn a_missing_preload_is_reported_in_a_project_on_disk() {
         "extends Node\nconst A = preload(\"res://icon.png\")\n",
     )]);
     assert!(!check(&p, "res://a.gd").contains("ERROR"));
+}
+
+#[test]
+fn types_not_found_in_containers_signals_and_loops() {
+    // Checked against Godot 4.7.2: `Array[Missing]` is an untyped Array,
+    // a loop variable of a type not found a weak Variant, and a signal's
+    // parameter types are resolved with the signal.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+var m3: Array[Missing] = []\n\
+var m5: Dictionary[String, Missing] = {}\n\
+signal sig(x: Missing)\n\
+func f() -> void:\n\
+\tvar a := m3[0]\n\
+\tvar b := m5[\"a\"]\n\
+\tfor k: Missing in [1, 2]:\n\
+\t\tvar c := k\n\
+\t\tprint(c)\n\
+\tprint(a, b)\n",
+    )]);
+    assert_eq!(
+        check(&p, "res://a.gd"),
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 3: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 4: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 6: Cannot infer the type of \"a\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 7: Cannot infer the type of \"b\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 8: Could not find type \"Missing\" in the current scope.\n\
+>> ERROR at line 9: Cannot infer the type of \"c\" variable because the value doesn't have a set type.\n"
+    );
+}
+
+#[test]
+fn a_missing_preload_is_a_null_object() {
+    // Checked against Godot 4.7.2: the value is an object, null, not `null`.
+    // It converts to no builtin type, and only compares with `null` or is
+    // tested when a constant is reduced: Godot doesn't fold it otherwise.
+    let root = std::env::temp_dir().join(format!("gdanalyzer-null-object-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("project.godot"), "[application]\n").unwrap();
+    std::fs::write(
+        root.join("t.gd"),
+        "extends Node\n\
+const U = preload(\"res://gone.gd\")\n\
+const K: int = U\n\
+const P = U + 1\n\
+const Q = U == null\n\
+const M = U and true\n\
+const I = U in [1]\n\
+func f() -> void:\n\
+\tvar d: int = U\n\
+\tvar s: String = U\n\
+\tvar o: Object = U\n\
+\tvar q: bool = Q\n\
+\tprint(d, s, o, q, P, M, I)\n\
+const IN_STRING = U in \"abc\"\n\
+const IN_PACKED = U in PackedStringArray([\"a\"])\n\
+const IN_OBJECT = 1 in U\n\
+const IN_ARRAY = U in [null]\n",
+    )
+    .unwrap();
+    let p = gdanalyzer::project::Project::open(&root);
+    let out = p.check_like_godot_tests("res://t.gd").unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        out,
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Preload file \"res://gone.gd\" does not exist.\n\
+>> ERROR at line 3: Failed to convert a value of type \"<unresolved type>\" to \"int\".\n\
+>> ERROR at line 4: Assigned value for constant \"P\" isn't a constant expression.\n\
+>> ERROR at line 9: Failed to convert a value of type \"<unresolved type>\" to \"int\".\n\
+>> ERROR at line 10: Failed to convert a value of type \"<unresolved type>\" to \"String\".\n\
+>> ERROR at line 14: Assigned value for constant \"IN_STRING\" isn't a constant expression.\n\
+>> ERROR at line 15: Assigned value for constant \"IN_PACKED\" isn't a constant expression.\n\
+>> ERROR at line 16: Assigned value for constant \"IN_OBJECT\" isn't a constant expression.\n"
+    );
 }
 
 #[test]
@@ -583,4 +686,285 @@ fn preloaded_resources_are_typed_from_their_files() {
     ] {
         assert!(bad.contains(expected), "{expected}\n{bad}");
     }
+}
+
+#[test]
+fn a_typed_constant_whose_value_failed_is_null() {
+    // Godot 4.7.2: the constant keeps its type but holds `null`, and is
+    // folded as such wherever every operand is constant.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+const W: int = Missing.W\n\
+const C: float = Missing.C\n\
+var x: float = W * C\n\
+var y = W - 1\n\
+var z = W * y\n\
+func f() -> void:\n\
+\tvar r := Rect2i(0, 0, W, W)\n\
+\tvar v := Vector2(C, C)\n\
+\tvar g := float(W)\n\
+\tvar c := Color(Color.RED)\n\
+\tprint(r, v, g, c)\n",
+    )]);
+    let out = check(&p, "res://a.gd");
+    for expected in [
+        ">> ERROR at line 4: Invalid operands to operator *, Nil and Nil.",
+        ">> ERROR at line 5: Invalid operands to operator -, Nil and int.",
+        r#">> ERROR at line 8: No constructor of "Rect2i" matches the signature "Rect2i(int, int, int, int)"."#,
+        r#">> ERROR at line 9: No constructor of "Vector2" matches the signature "Vector2(float, float)"."#,
+        r#">> ERROR at line 10: No constructor of "float" matches the signature "float(int)"."#,
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+    // `W * y` isn't constant, and `Color.RED` is a value the port doesn't hold.
+    assert!(!out.contains("line 6:"), "{out}");
+    assert!(!out.contains("line 11:"), "{out}");
+}
+
+#[test]
+fn values_computed_from_undeclared_names_cannot_be_inferred() {
+    // Godot 4.7.2: what comes from an undeclared name, or from a function
+    // whose return type isn't found, has a weak type; `:=` fails, and the
+    // variable is then a `Variant`, so `:=` from it fails too.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+func get_s() -> MissingType:\n\
+\treturn null\n\
+func f(p: float) -> void:\n\
+\tvar dist := sqrt(2.0) * Missing.X\n\
+\tvar back := dist * cos(p)\n\
+\tvar s := get_s()\n\
+\tvar ok1 := Missing is int\n\
+\tvar ok2 := [dist]\n\
+\tvar ok3 := str(Missing)\n\
+\tvar ok4 = Missing\n\
+\tprint(back, s, ok1, ok2, ok3, ok4)\n",
+    )]);
+    let out = check(&p, "res://a.gd");
+    for line in [5, 6, 7] {
+        assert!(
+            out.contains(&format!("line {line}: Cannot infer the type of")),
+            "missing line {line} in:\n{out}"
+        );
+    }
+    for line in [8, 9, 10, 11] {
+        assert!(!out.contains(&format!("line {line}: Cannot")), "{out}");
+        assert!(!out.contains(&format!("line {line}: Could not")), "{out}");
+    }
+}
+
+#[test]
+fn a_declared_type_that_is_not_found_is_a_weak_variant() {
+    // Godot 4.7.2's `bad_type`: `:=` from such a variable, parameter or
+    // function fails, but `Array[Missing]` stays an `Array`.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+var m: Missing\n\
+var arr: Array[Missing] = []\n\
+func get_m() -> Missing:\n\
+\treturn m\n\
+func f(x: Missing) -> void:\n\
+\tvar a := x\n\
+\tvar b := m\n\
+\tvar c := get_m()\n\
+\tvar d := arr\n\
+\tvar e: int = x\n\
+\tprint(a, b, c, d, e)\n",
+    )]);
+    let out = check(&p, "res://a.gd");
+    for line in [7, 8, 9] {
+        assert!(
+            out.contains(&format!("line {line}: Cannot infer the type of")),
+            "missing line {line} in:\n{out}"
+        );
+    }
+    assert!(!out.contains("line 10:"), "{out}");
+    assert!(!out.contains("line 11:"), "{out}");
+}
+
+#[test]
+fn a_member_of_another_script_that_fails_is_reported_once() {
+    // Checked against Godot 4.7.2: the other script's parser is shared for
+    // the whole analysis, so each of its members is resolved once, with
+    // what it reaches on the way (`H` resolves `W`).
+    let grid = "class_name Grid\n\
+extends Node\n\
+const W: int = Missing.W\n\
+const H: int = W + 1\n\
+const OK: int = 3\n\
+func setup(a: Missing2) -> void:\n\
+\tpass\n\
+func fine(a: int) -> void:\n\
+\tpass\n";
+    let p = project(&[
+        ("res://grid.gd", grid),
+        (
+            "res://gen.gd",
+            "extends Node\n\
+const _W: int = Grid.W\n\
+const _W2: int = Grid.W\n\
+const _H: int = Grid.H\n\
+const _K := Grid.OK\n\
+func f(g: Grid) -> void:\n\
+\tg.setup(null)\n\
+\tg.setup(null)\n\
+\tg.fine(1)\n",
+        ),
+        (
+            "res://gen3.gd",
+            "extends Node\nconst _H: int = Grid.H\nconst _W: int = Grid.W\n",
+        ),
+    ]);
+    let errors = |path| {
+        check(&p, path)
+            .lines()
+            .filter(|l| l.contains("external class member"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors("res://gen.gd"),
+        [
+            r#">> ERROR at line 2: Could not resolve external class member "W"."#,
+            r#">> ERROR at line 4: Could not resolve external class member "H"."#,
+            r#">> ERROR at line 7: Could not resolve external class member "setup"."#,
+        ]
+    );
+    assert_eq!(
+        errors("res://gen3.gd"),
+        [r#">> ERROR at line 2: Could not resolve external class member "H"."#]
+    );
+}
+
+#[test]
+fn a_base_script_that_fails_is_reported_by_its_children() {
+    // Checked against Godot 4.7.2: the base's interface, then its function
+    // bodies, are resolved before the class's own; every interface comes
+    // before any body.
+    let p = project(&[
+        (
+            "res://grid.gd",
+            "class_name Grid\nextends Node\nconst W: int = Missing.W\nfunc setup(a: Missing2) -> void:\n\tpass\n",
+        ),
+        (
+            "res://b2.gd",
+            "class_name B2\nextends Node\nfunc g() -> void:\n\tvar x: int = \"s\"\n",
+        ),
+        (
+            "res://base3.gd",
+            "extends Node\nconst W: int = Missing.W\nfunc g() -> void:\n\tvar x: int = \"s\"\n",
+        ),
+        (
+            "res://child.gd",
+            "# comment\n\nextends Grid\nfunc f() -> void:\n\tsetup(null)\n\tprint(W)\n",
+        ),
+        (
+            "res://child2.gd",
+            "@tool\nclass_name C2\nextends B2\nfunc f() -> void:\n\tg()\n",
+        ),
+        (
+            "res://child3.gd",
+            "extends \"res://base3.gd\"\nfunc f() -> void:\n\tprint(W)\n",
+        ),
+        (
+            "res://child4.gd",
+            "extends Node\nfunc f() -> void:\n\tvar x: int = Grid.W\nclass Inner extends Grid:\n\tpass\n",
+        ),
+    ]);
+    let errors = |path| {
+        check(&p, path)
+            .lines()
+            .filter(|l| l.contains("Could not resolve"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors("res://child.gd"),
+        [r#">> ERROR at line 3: Could not resolve class "Grid"."#]
+    );
+    assert_eq!(
+        errors("res://child2.gd"),
+        [r#">> ERROR at line 2: Could not resolve class "B2"."#]
+    );
+    assert_eq!(
+        errors("res://child3.gd"),
+        [
+            r#">> ERROR at line 1: Could not resolve class "res://base3.gd"."#,
+            r#">> ERROR at line 1: Could not resolve class "res://base3.gd"."#,
+        ]
+    );
+    assert_eq!(
+        errors("res://child4.gd"),
+        [r#">> ERROR at line 4: Could not resolve class "Grid"."#]
+    );
+}
+
+#[test]
+fn missing_files_and_failed_constants_across_scripts() {
+    // Checked against Godot 4.7.2.
+    let dir = std::env::temp_dir().join(format!("gdanalyzer-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [
+        (
+            "project.godot",
+            "config_version=5\n\n[autoload]\n\nGone=\"*res://gone.gd\"\n",
+        ),
+        (
+            "grid.gd",
+            "class_name Grid\nextends Node\nconst W: int = Missing.W\n",
+        ),
+        // A constant of another script whose value failed is `null`.
+        (
+            "gen.gd",
+            "extends Node\nconst _W: int = Grid.W\nfunc f() -> void:\n\tvar a := _W - 1\n\tvar b := float(_W)\n\tvar c := _W / 2.0\n\tvar d := 1.0 - c\n\tprint(a, b, d)\n",
+        ),
+        // An autoload without its script is a Node.
+        (
+            "uses_gone.gd",
+            "extends Node\nfunc f() -> void:\n\tvar a := Gone.anything\n\tvar n: Node = Gone\n\tprint(a, n)\n",
+        ),
+        // A missing base path stops the analysis, inner classes included.
+        (
+            "orphan.gd",
+            "@tool\nextends \"res://missing.gd\"\nclass Inner extends \"res://nope.gd\":\n\tpass\nfunc f() -> void:\n\tvar b: int = \"s\"\n",
+        ),
+        (
+            "inner_orphan.gd",
+            "extends Node\nclass Inner extends \"res://nope.gd\":\n\tpass\nfunc f() -> void:\n\tvar b: int = \"s\"\n",
+        ),
+    ];
+    for (path, source) in files {
+        std::fs::write(dir.join(path), source).unwrap();
+    }
+    let p = Project::open(&dir);
+    assert_eq!(
+        check(&p, "res://gen.gd"),
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Could not resolve external class member \"W\".\n\
+>> ERROR at line 4: Invalid operands to operator -, Nil and int.\n\
+>> ERROR at line 4: Cannot infer the type of \"a\" variable because the value is \"null\".\n\
+>> ERROR at line 5: No constructor of \"float\" matches the signature \"float(int)\".\n\
+>> ERROR at line 6: Invalid operands to operator /, Nil and float.\n\
+>> ERROR at line 6: Cannot infer the type of \"c\" variable because the value is \"null\".\n\
+>> ERROR at line 7: Cannot infer the type of \"d\" variable because the value doesn't have a set type.\n"
+    );
+    let out = check(&p, "res://uses_gone.gd");
+    assert!(
+        out.contains("line 3: Cannot infer the type of \"a\""),
+        "{out}"
+    );
+    assert!(!out.contains("line 4"), "{out}");
+    assert_eq!(
+        check(&p, "res://orphan.gd"),
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 2: Could not resolve super class path \"res://missing.gd\".\n"
+    );
+    assert_eq!(
+        check(&p, "res://inner_orphan.gd"),
+        "GDTEST_ANALYZER_ERROR\n>> ERROR at line 2: Could not resolve super class path \"res://nope.gd\".\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
