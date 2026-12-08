@@ -19,9 +19,9 @@ dependencies = [
 
 [[package]]
 name = "gdsyntax"
-version = "0.1.7"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "061eb00cd712d8d03b2115fe60feb5de4eb6c6077494d4e0654a101c86cd3366"
+checksum = "fa02b68444234902ca9ecf7c73bfac74ff8b08ba8664460f4fdd99c2cb159b6c"
 dependencies = [
  "rowan",
 ]
