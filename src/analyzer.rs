@@ -196,6 +196,13 @@ pub struct Analyzer<'a> {
     /// Constant expressions whose value the port doesn't hold, only the
     /// type (`Color.RED`): constant for checks, never folded.
     opaque_constants: HashSet<NodeId>,
+    /// Initializers of this script's constants that Godot found not
+    /// constant: the constant is still one, of value `null`.
+    nil_constants: HashSet<NodeId>,
+    /// Identifiers naming one of `nil_constants`.
+    nil_identifiers: HashSet<NodeId>,
+    /// Identifiers reported as not declared.
+    undeclared: HashSet<NodeId>,
     /// The type Godot gives a function without a return type once its body
     /// is resolved (`decide_suite_type`), for this script's functions.
     inferred_returns: HashMap<NodeId, DataType>,
@@ -482,6 +489,9 @@ impl<'a> Analyzer<'a> {
             resolved: HashSet::new(),
             owner_class: HashMap::new(),
             opaque_constants: HashSet::new(),
+            nil_constants: HashSet::new(),
+            undeclared: HashSet::new(),
+            nil_identifiers: HashSet::new(),
             inferred_returns: HashMap::new(),
             member_source: None,
             from_lambda_body: false,
@@ -1075,6 +1085,10 @@ impl<'a> Analyzer<'a> {
                 if let Some(i) = init {
                     if tree[i].is_constant {
                         value = Some(tree[i].reduced_value.clone());
+                    } else if c.script.is_none() && self.nil_constants.contains(&i) {
+                        // `reduce_identifier` takes the initializer's
+                        // reduced value, never set: `null`.
+                        value = Some(Variant::Nil);
                     }
                     let it = &tree[i].datatype;
                     if it.kind == TypeKind::Class && it.is_meta_type && !it.unknown {
@@ -2183,6 +2197,7 @@ impl<'a> Analyzer<'a> {
     /// (calls, built-in constants) may be constant in Godot.
     fn surely_not_constant(&mut self, expr: NodeId) -> bool {
         let children: Vec<NodeId> = match self.node(expr).kind.clone() {
+            Kind::Identifier { .. } if self.undeclared.contains(&expr) => return true,
             Kind::Identifier {
                 source:
                     IdentifierSource::MemberVariable
@@ -2209,6 +2224,8 @@ impl<'a> Analyzer<'a> {
                 };
             }
             Kind::BinaryOp { left, right, .. } => [left, right].into_iter().flatten().collect(),
+            // Constant only when its base and its index are.
+            Kind::Subscript { base, index, .. } => [base, index].into_iter().flatten().collect(),
             Kind::UnaryOp { operand, .. } => operand.into_iter().collect(),
             Kind::TernaryOp {
                 condition,
@@ -3064,6 +3081,7 @@ impl<'a> Analyzer<'a> {
             let init_constant =
                 self.node(init).is_constant || self.opaque_constants.contains(&init);
             if is_constant && !init_constant && self.surely_not_constant(init) {
+                self.nil_constants.insert(init);
                 self.push_error(
                     format!("Assigned value for {kind} \"{name}\" isn't a constant expression."),
                     init,
@@ -4764,6 +4782,7 @@ impl<'a> Analyzer<'a> {
             format!("Identifier \"{name}\" not declared in the current scope."),
             id,
         );
+        self.undeclared.insert(id);
         self.set_dt(id, DataType::unknown());
     }
 
@@ -4858,6 +4877,13 @@ impl<'a> Analyzer<'a> {
                         Some(v) => {
                             self.p.tree[id].is_constant = true;
                             self.p.tree[id].reduced_value = v.clone();
+                            let init = hit.local_node.and_then(|n| match &self.node(n).kind {
+                                Kind::Constant(a) => a.initializer,
+                                _ => None,
+                            });
+                            if init.is_some_and(|i| self.nil_constants.contains(&i)) {
+                                self.nil_identifiers.insert(id);
+                            }
                         }
                         None => t.unknown = true,
                     }
@@ -5945,6 +5971,59 @@ impl<'a> Analyzer<'a> {
         false
     }
 
+    /// `Variant::construct` on constant arguments, for the one case the
+    /// port can decide without the values: a typed constant holding `null`
+    /// (its initializer failed), where no constructor of that many
+    /// arguments takes `null` (`Variant` or `Object`) at its place.
+    fn construct_with_nil_constants(
+        &mut self,
+        call: NodeId,
+        builtin: VariantType,
+        function_name: &str,
+        arguments: &[NodeId],
+        types: &[DataType],
+    ) {
+        let nil_at: Vec<usize> = (0..arguments.len())
+            .filter(|&i| {
+                let t = &types[i];
+                self.nil_identifiers.contains(&arguments[i])
+                    && !t.unknown
+                    && t.kind == TypeKind::Builtin
+                    && t.builtin_type != VariantType::Nil
+                    && !t.is_meta_type
+            })
+            .collect();
+        if nil_at.is_empty() {
+            return;
+        }
+        let Some(info) = self.e.builtins.get(builtin.name()) else {
+            return;
+        };
+        let takes_nil = |name: &str| !matches!(VariantType::from_name(name), Some(t) if t != VariantType::Object && t != VariantType::Nil);
+        let fails = info
+            .constructors
+            .iter()
+            .filter(|c| c.len() == arguments.len())
+            .all(|c| nil_at.iter().any(|&i| !takes_nil(&c[i])));
+        if !fails {
+            return;
+        }
+        let signature: Vec<String> = types.iter().map(|t| t.to_string()).collect();
+        let callee = match &self.node(call).kind {
+            Kind::Call {
+                callee: Some(c), ..
+            } => *c,
+            _ => call,
+        };
+        self.push_error(
+            format!(
+                "No constructor of \"{function_name}\" matches the signature \"{function_name}({})\".",
+                signature.join(", ")
+            ),
+            callee,
+        );
+    }
+
     fn reduce_builtin_constructor(
         &mut self,
         call: NodeId,
@@ -5955,6 +6034,9 @@ impl<'a> Analyzer<'a> {
     ) -> DataType {
         let call_type = DataType::builtin(builtin, TypeSource::AnnotatedExplicit);
         let types: Vec<DataType> = arguments.iter().map(|a| self.dt(*a)).collect();
+        if all_constant && !is_type_shared(builtin) {
+            self.construct_with_nil_constants(call, builtin, function_name, arguments, &types);
+        }
         if all_constant || types.iter().any(|t| t.unknown || !Self::checkable(t)) {
             // Godot constructs constant values while analyzing: not ported.
             return call_type;

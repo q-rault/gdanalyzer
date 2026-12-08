@@ -584,3 +584,37 @@ fn preloaded_resources_are_typed_from_their_files() {
         assert!(bad.contains(expected), "{expected}\n{bad}");
     }
 }
+
+#[test]
+fn a_typed_constant_whose_value_failed_is_null() {
+    // Godot 4.7.2: the constant keeps its type but holds `null`, and is
+    // folded as such wherever every operand is constant.
+    let p = project(&[(
+        "res://a.gd",
+        "extends Node\n\
+const W: int = Missing.W\n\
+const C: float = Missing.C\n\
+var x: float = W * C\n\
+var y = W - 1\n\
+var z = W * y\n\
+func f() -> void:\n\
+\tvar r := Rect2i(0, 0, W, W)\n\
+\tvar v := Vector2(C, C)\n\
+\tvar g := float(W)\n\
+\tvar c := Color(Color.RED)\n\
+\tprint(r, v, g, c)\n",
+    )]);
+    let out = check(&p, "res://a.gd");
+    for expected in [
+        ">> ERROR at line 4: Invalid operands to operator *, Nil and Nil.",
+        ">> ERROR at line 5: Invalid operands to operator -, Nil and int.",
+        r#">> ERROR at line 8: No constructor of "Rect2i" matches the signature "Rect2i(int, int, int, int)"."#,
+        r#">> ERROR at line 9: No constructor of "Vector2" matches the signature "Vector2(float, float)"."#,
+        r#">> ERROR at line 10: No constructor of "float" matches the signature "float(int)"."#,
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+    // `W * y` isn't constant, and `Color.RED` is a value the port doesn't hold.
+    assert!(!out.contains("line 6:"), "{out}");
+    assert!(!out.contains("line 11:"), "{out}");
+}
