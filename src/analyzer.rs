@@ -167,6 +167,8 @@ struct Hit {
     /// A constant whose value is `null` in Godot though its type isn't
     /// `Nil` (`ParsedScript::nil_values`).
     nil_value: bool,
+    /// For a member of another script: that script and the member's node.
+    external: Option<(Rc<ParsedScript>, NodeId)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,6 +214,11 @@ pub struct Analyzer<'a> {
     /// Members resolved from a lambda's body, which Godot resolves after
     /// the member holding the lambda: no cyclic reference through it.
     from_lambda_body: bool,
+    /// Class members being resolved, with the error count when each began.
+    member_stack: Vec<(NodeId, usize)>,
+    /// Members of other scripts resolved so far: Godot shares their parser
+    /// for the whole analysis, so it resolves each once.
+    external_resolved: HashSet<(String, NodeId)>,
     /// How many lambda bodies are being resolved.
     lambda_body_depth: usize,
     /// The enum values whose custom value is being reduced.
@@ -495,6 +502,8 @@ impl<'a> Analyzer<'a> {
             member_source: None,
             from_lambda_body: false,
             lambda_body_depth: 0,
+            member_stack: Vec::new(),
+            external_resolved: HashSet::new(),
             resolving_enum_values: HashSet::new(),
             current_enum: None,
             current_enum_index: 0,
@@ -1027,6 +1036,7 @@ impl<'a> Analyzer<'a> {
                     local_node: c.script.is_none().then_some(c.id),
                     script_value: None,
                     nil_value: false,
+                    external: None,
                 }));
             }
             if let Some(m) = data.get_member(name).cloned() {
@@ -1089,6 +1099,7 @@ impl<'a> Analyzer<'a> {
                 local_node: Some(m.node),
                 script_value: None,
                 nil_value: false,
+                external: None,
             };
         }
         let tree = self.tree_of(c);
@@ -1192,6 +1203,7 @@ impl<'a> Analyzer<'a> {
             local_node: local.then_some(m.node),
             script_value,
             nil_value,
+            external: c.script.clone().map(|s| (s, m.node)),
         }
     }
 
@@ -1228,6 +1240,7 @@ impl<'a> Analyzer<'a> {
                         local_node: None,
                         script_value: None,
                         nil_value: false,
+                        external: None,
                     }));
                 }
                 let member = data.get_member(member_name).cloned();
@@ -1287,6 +1300,7 @@ impl<'a> Analyzer<'a> {
                     local_node: None,
                     script_value: None,
                     nil_value: false,
+                    external: None,
                 }));
             }
             return self.lookup_native(&base.native_type, name);
@@ -1308,6 +1322,7 @@ impl<'a> Analyzer<'a> {
                 local_node: None,
                 script_value: None,
                 nil_value: false,
+                external: None,
             }))
         };
         if let Some(owner) =
@@ -1374,6 +1389,7 @@ impl<'a> Analyzer<'a> {
                 local_node: None,
                 script_value: None,
                 nil_value: false,
+                external: None,
             }));
         }
         Lookup::NotFound
@@ -1885,6 +1901,118 @@ impl<'a> Analyzer<'a> {
 
     /// Resolves a member variable or constant, on first use or in order.
     fn resolve_member(&mut self, node: NodeId) {
+        let tracked = self.begin_member_resolution(node, self.resolved.contains(&node));
+        self.resolve_member_inner(node);
+        if tracked {
+            self.end_member_resolution();
+        }
+    }
+
+    /// Notes the class member `node` reached from the member being resolved,
+    /// and starts tracking its own resolution unless it is resolved (or
+    /// being resolved) already. Returns whether it started.
+    fn begin_member_resolution(&mut self, node: NodeId, resolved: bool) -> bool {
+        if !self.owner_class.contains_key(&node) {
+            return false;
+        }
+        if let Some(&(top, _)) = self.member_stack.last()
+            && top != node
+        {
+            self.p.member_deps.entry(top).or_default().push((None, node));
+        }
+        if resolved || self.resolving.contains(&node) {
+            return false;
+        }
+        self.member_stack.push((node, self.p.errors.len()));
+        true
+    }
+
+    fn end_member_resolution(&mut self) {
+        if let Some((node, errors)) = self.member_stack.pop()
+            && self.p.errors.len() > errors
+        {
+            self.p.failing_members.insert(node);
+        }
+    }
+
+    /// `resolve_class_member` on a member of another script, which Godot
+    /// resolves in that script's parser, shared for the whole analysis: the
+    /// first time, an error there is reported here too.
+    fn external_member(
+        &mut self,
+        script: &Rc<ParsedScript>,
+        member: NodeId,
+        name: &str,
+        source: NodeId,
+    ) {
+        let path = script.script_path.clone();
+        if let Some(&(top, _)) = self.member_stack.last() {
+            self.p
+                .member_deps
+                .entry(top)
+                .or_default()
+                .push((Some(path.clone()), member));
+        }
+        if self.external_resolved.contains(&(path.clone(), member)) {
+            return;
+        }
+        let fails = self.member_fails(script, member, &mut HashSet::new());
+        self.mark_external_resolved(script, member);
+        if fails {
+            self.push_error(
+                format!("Could not resolve external class member \"{name}\"."),
+                source,
+            );
+        }
+    }
+
+    /// Whether resolving `member` of `script` from scratch pushes errors.
+    fn member_fails(
+        &self,
+        script: &ParsedScript,
+        member: NodeId,
+        visited: &mut HashSet<(String, NodeId)>,
+    ) -> bool {
+        if !visited.insert((script.script_path.clone(), member)) {
+            return false;
+        }
+        if script.failing_members.contains(&member) {
+            return true;
+        }
+        let Some(deps) = script.member_deps.get(&member) else {
+            return false;
+        };
+        deps.iter().any(|(path, dep)| match path {
+            None => self.member_fails(script, *dep, visited),
+            Some(path) => self
+                .project
+                .and_then(|p| p.analyzed(path))
+                .is_some_and(|other| self.member_fails(&other, *dep, visited)),
+        })
+    }
+
+    /// Marks `member` and what its resolution reaches as resolved.
+    fn mark_external_resolved(&mut self, script: &ParsedScript, member: NodeId) {
+        if !self
+            .external_resolved
+            .insert((script.script_path.clone(), member))
+        {
+            return;
+        }
+        let deps = script.member_deps.get(&member).cloned().unwrap_or_default();
+        for (path, dep) in deps {
+            match path {
+                None => self.mark_external_resolved(script, dep),
+                Some(path) => {
+                    if let Some(other) = self.project.and_then(|p| p.analyzed(&path)) {
+                        self.mark_external_resolved(&other, dep);
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_member_inner(&mut self, node: NodeId) {
         if self.resolved.contains(&node) {
             return;
         }
@@ -3632,6 +3760,15 @@ impl<'a> Analyzer<'a> {
     }
 
     fn resolve_function_signature(&mut self, f: NodeId) {
+        let resolved = self.p.tree.function(f).resolved_signature;
+        let tracked = self.begin_member_resolution(f, resolved);
+        self.resolve_function_signature_inner(f);
+        if tracked {
+            self.end_member_resolution();
+        }
+    }
+
+    fn resolve_function_signature_inner(&mut self, f: NodeId) {
         if self.p.tree.function(f).resolved_signature {
             return;
         }
@@ -4624,6 +4761,18 @@ impl<'a> Analyzer<'a> {
                 .is_some_and(|project| project.is_on_disk() && !project.exists(&resolved))
         {
             self.push_error(format!("Preload file \"{resolved}\" does not exist."), p);
+            // Godot goes on with no resource: a null object, constant, whose
+            // type `type_from_variant` leaves unset, so a weak Variant once
+            // `reduce_expression` ends.
+            self.p.tree[expr].is_constant = true;
+            self.p.tree[expr].reduced_value = Variant::Nil;
+            self.set_dt(
+                expr,
+                DataType {
+                    kind: TypeKind::Variant,
+                    ..Default::default()
+                },
+            );
             return;
         }
         if resolved.ends_with(".gd") && (self.project.is_some() || resolved == self.p.script_path) {
@@ -4911,6 +5060,9 @@ impl<'a> Analyzer<'a> {
                 return true;
             }
         };
+        if let Some((script, member)) = &hit.external {
+            self.external_member(script, *member, name, id);
+        }
         self.apply_hit(id, &hit);
         // Instance members from a static context.
         let source_type = match hit.kind {
@@ -5838,9 +5990,12 @@ impl<'a> Analyzer<'a> {
                         return SigLookup::Error;
                     }
                     let mut in_cycle = false;
-                    if c.script.is_none() {
-                        in_cycle = self.function_cycle(m.node, function_name, call);
-                        self.resolve_function_signature(m.node);
+                    match &c.script {
+                        None => {
+                            in_cycle = self.function_cycle(m.node, function_name, call);
+                            self.resolve_function_signature(m.node);
+                        }
+                        Some(script) => self.external_member(script, m.node, function_name, call),
                     }
                     let tree = self.tree_of(&c);
                     let f = tree.function(m.node);
@@ -6935,6 +7090,9 @@ impl<'a> Analyzer<'a> {
         let bt = bt.clone();
         match self.lookup_in_class(&bt, name, true) {
             Lookup::Found(hit) => {
+                if let Some((script, member)) = &hit.external {
+                    self.external_member(script, *member, name, attr);
+                }
                 self.apply_hit(attr, &hit);
                 let t = self.dt(attr);
                 if self.node(attr).is_constant {

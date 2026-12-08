@@ -472,9 +472,34 @@ fn a_missing_preload_is_reported_in_a_project_on_disk() {
         "extends Node\nconst A = preload(\"nope.gd\")\nconst B = preload(\"here.gd\")\n",
     )
     .unwrap();
+    // The failed preload is a constant null object: a typed constant keeps
+    // its type, an untyped one is a Variant, and neither is reported again.
+    std::fs::write(
+        root.join("b.gd"),
+        "extends Node\n\
+const S: Script = preload(\"res://gone.gd\")\n\
+const U = preload(\"res://gone.gd\")\n\
+func f() -> void:\n\
+\tvar a := S.foo()\n\
+\tvar b := S.new()\n\
+\tvar c := U.foo()\n\
+\tvar d = U.foo()\n\
+\tprint(a, b, c, d)\n",
+    )
+    .unwrap();
     let p = gdanalyzer::project::Project::open(&root);
     let out = p.check_like_godot_tests("res://sub/a.gd").unwrap();
+    let out_b = p.check_like_godot_tests("res://b.gd").unwrap();
     std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        out_b,
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Preload file \"res://gone.gd\" does not exist.\n\
+>> ERROR at line 3: Preload file \"res://gone.gd\" does not exist.\n\
+>> ERROR at line 5: Cannot infer the type of \"a\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 6: Cannot infer the type of \"b\" variable because the value doesn't have a set type.\n\
+>> ERROR at line 7: Cannot infer the type of \"c\" variable because the value doesn't have a set type.\n"
+    );
     assert!(
         out.contains(">> ERROR at line 2: Preload file \"res://sub/nope.gd\" does not exist."),
         "{out}"
@@ -683,6 +708,60 @@ func f(x: Missing) -> void:\n\
 }
 
 #[test]
+fn a_member_of_another_script_that_fails_is_reported_once() {
+    // Checked against Godot 4.7.2: the other script's parser is shared for
+    // the whole analysis, so each of its members is resolved once, with
+    // what it reaches on the way (`H` resolves `W`).
+    let grid = "class_name Grid\n\
+extends Node\n\
+const W: int = Missing.W\n\
+const H: int = W + 1\n\
+const OK: int = 3\n\
+func setup(a: Missing2) -> void:\n\
+\tpass\n\
+func fine(a: int) -> void:\n\
+\tpass\n";
+    let p = project(&[
+        ("res://grid.gd", grid),
+        (
+            "res://gen.gd",
+            "extends Node\n\
+const _W: int = Grid.W\n\
+const _W2: int = Grid.W\n\
+const _H: int = Grid.H\n\
+const _K := Grid.OK\n\
+func f(g: Grid) -> void:\n\
+\tg.setup(null)\n\
+\tg.setup(null)\n\
+\tg.fine(1)\n",
+        ),
+        (
+            "res://gen3.gd",
+            "extends Node\nconst _H: int = Grid.H\nconst _W: int = Grid.W\n",
+        ),
+    ]);
+    let errors = |path| {
+        check(&p, path)
+            .lines()
+            .filter(|l| l.contains("external class member"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        errors("res://gen.gd"),
+        [
+            r#">> ERROR at line 2: Could not resolve external class member "W"."#,
+            r#">> ERROR at line 4: Could not resolve external class member "H"."#,
+            r#">> ERROR at line 7: Could not resolve external class member "setup"."#,
+        ]
+    );
+    assert_eq!(
+        errors("res://gen3.gd"),
+        [r#">> ERROR at line 2: Could not resolve external class member "H"."#]
+    );
+}
+
+#[test]
 fn missing_files_and_failed_constants_across_scripts() {
     // Checked against Godot 4.7.2.
     let dir = std::env::temp_dir().join(format!("gdanalyzer-missing-{}", std::process::id()));
@@ -724,6 +803,7 @@ fn missing_files_and_failed_constants_across_scripts() {
     assert_eq!(
         check(&p, "res://gen.gd"),
         "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Could not resolve external class member \"W\".\n\
 >> ERROR at line 4: Invalid operands to operator -, Nil and int.\n\
 >> ERROR at line 4: Cannot infer the type of \"a\" variable because the value is \"null\".\n\
 >> ERROR at line 5: No constructor of \"float\" matches the signature \"float(int)\".\n\

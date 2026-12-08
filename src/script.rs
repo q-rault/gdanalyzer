@@ -135,6 +135,12 @@ pub struct ParsedScript {
     /// isn't `Nil`: initializers of typed constants that failed, and the
     /// names of such constants. Read from other scripts too.
     pub(crate) nil_values: std::collections::HashSet<NodeId>,
+    /// Class members whose resolution pushed errors (Godot's
+    /// `resolve_class_member`, with what it resolved on the way).
+    pub(crate) failing_members: std::collections::HashSet<NodeId>,
+    /// The class members each member's resolution reached: of this script
+    /// (`None`), or of another one (its path).
+    pub(crate) member_deps: std::collections::HashMap<NodeId, Vec<(Option<String>, NodeId)>>,
 }
 
 impl ParsedScript {
@@ -148,6 +154,8 @@ impl ParsedScript {
             warning_ignore_start_lines: Default::default(),
             has_icon: false,
             nil_values: Default::default(),
+            failing_members: Default::default(),
+            member_deps: Default::default(),
             is_tool: false,
             has_syntax_errors: false,
             eof_line: 1,
