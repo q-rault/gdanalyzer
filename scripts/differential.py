@@ -41,11 +41,18 @@ ROOT = HERE.parent
 def build_gdcompile(gdcompile_dir: Path) -> Path:
     target = ROOT / "target" / "differential"
     patch = f'patch.crates-io.gdanalyzer.path="{ROOT}"'
-    subprocess.run(
-        ["cargo", "build", "--quiet", "--release", "--config", patch,
-         "--target-dir", str(target)],
-        cwd=gdcompile_dir, check=True,
-    )
+    # The patch rewrites gdcompile's Cargo.lock: put it back afterwards.
+    lock = gdcompile_dir / "Cargo.lock"
+    saved = lock.read_bytes() if lock.exists() else None
+    try:
+        subprocess.run(
+            ["cargo", "build", "--quiet", "--release", "--config", patch,
+             "--target-dir", str(target)],
+            cwd=gdcompile_dir, check=True,
+        )
+    finally:
+        if saved is not None:
+            lock.write_bytes(saved)
     return target / "release" / "gdcompile"
 
 
