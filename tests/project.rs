@@ -514,6 +514,45 @@ func f() -> void:\n\
 }
 
 #[test]
+fn a_missing_preload_is_a_null_object() {
+    // Checked against Godot 4.7.2: the value is an object, null, not `null`.
+    // It converts to no builtin type, and only compares with `null` or is
+    // tested when a constant is reduced: Godot doesn't fold it otherwise.
+    let root = std::env::temp_dir().join(format!("gdanalyzer-null-object-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("project.godot"), "[application]\n").unwrap();
+    std::fs::write(
+        root.join("t.gd"),
+        "extends Node\n\
+const U = preload(\"res://gone.gd\")\n\
+const K: int = U\n\
+const P = U + 1\n\
+const Q = U == null\n\
+const M = U and true\n\
+const I = U in [1]\n\
+func f() -> void:\n\
+\tvar d: int = U\n\
+\tvar s: String = U\n\
+\tvar o: Object = U\n\
+\tvar q: bool = Q\n\
+\tprint(d, s, o, q, P, M, I)\n",
+    )
+    .unwrap();
+    let p = gdanalyzer::project::Project::open(&root);
+    let out = p.check_like_godot_tests("res://t.gd").unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        out,
+        "GDTEST_ANALYZER_ERROR\n\
+>> ERROR at line 2: Preload file \"res://gone.gd\" does not exist.\n\
+>> ERROR at line 3: Failed to convert a value of type \"<unresolved type>\" to \"int\".\n\
+>> ERROR at line 4: Assigned value for constant \"P\" isn't a constant expression.\n\
+>> ERROR at line 9: Failed to convert a value of type \"<unresolved type>\" to \"int\".\n\
+>> ERROR at line 10: Failed to convert a value of type \"<unresolved type>\" to \"String\".\n"
+    );
+}
+
+#[test]
 fn script_autoloads_are_typed() {
     // Checked against Godot 4.7.2.
     let global = "extends Node\nvar score: int = 0\n\nfunc add(n: int) -> int:\n\treturn n\n";

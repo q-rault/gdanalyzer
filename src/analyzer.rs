@@ -300,11 +300,16 @@ fn variant_type_of(v: &Variant) -> VariantType {
         Variant::StringName(_) => VariantType::StringName,
         Variant::NodePath(_) => VariantType::NodePath,
         Variant::Array(_) => VariantType::Array,
+        Variant::NullObject => VariantType::Object,
     }
 }
 
 /// `type_from_variant` for the values the port can hold.
 fn type_from_variant(v: &Variant) -> DataType {
+    if *v == Variant::NullObject {
+        // No class to type it with: unset.
+        return DataType::default();
+    }
     let mut t = DataType::builtin(variant_type_of(v), TypeSource::AnnotatedExplicit);
     t.is_constant = true;
     t
@@ -2428,6 +2433,9 @@ impl<'a> Analyzer<'a> {
         if self.node(expr).is_constant {
             return Some(self.node(expr).reduced_value.clone());
         }
+        if let Some(Some(v)) = self.null_object_operation(expr) {
+            return Some(v);
+        }
         let Kind::Array { elements } = &self.node(expr).kind else {
             return None;
         };
@@ -2439,6 +2447,39 @@ impl<'a> Analyzer<'a> {
             .map(|e| self.array_reduced_value(*e))
             .collect::<Option<Vec<_>>>()?;
         Some(Variant::Array(values))
+    }
+
+    /// `make_binary_op_reduced_value` on a constant null object, which only
+    /// compares with `null` or an object, or is tested as a boolean: `None` when `expr` isn't such an
+    /// operation, `Some(None)` when Godot's evaluation fails.
+    fn null_object_operation(&self, expr: NodeId) -> Option<Option<Variant>> {
+        let Kind::BinaryOp {
+            operation,
+            left: Some(l),
+            right: Some(r),
+        } = self.node(expr).kind
+        else {
+            return None;
+        };
+        let (lv, rv) = (self.array_reduced_value(l)?, self.array_reduced_value(r)?);
+        if lv != Variant::NullObject && rv != Variant::NullObject {
+            return None;
+        }
+        let nullish = |v: &Variant| matches!(v, Variant::Nil | Variant::NullObject);
+        Some(match operation {
+            BinaryOp::CompEqual if nullish(&lv) && nullish(&rv) => Some(Variant::Bool(true)),
+            BinaryOp::CompNotEqual if nullish(&lv) && nullish(&rv) => Some(Variant::Bool(false)),
+            BinaryOp::LogicAnd => Some(Variant::Bool(lv.booleanize() && rv.booleanize())),
+            BinaryOp::LogicOr => Some(Variant::Bool(lv.booleanize() || rv.booleanize())),
+            BinaryOp::ContentTest => match &rv {
+                Variant::Array(items) if lv == Variant::NullObject => {
+                    Some(Variant::Bool(items.iter().any(nullish)))
+                }
+                // Not checked against Godot.
+                _ => return None,
+            },
+            _ => None,
+        })
     }
 
     /// `resolve_annotation`, for the constant check only: an argument is
@@ -2470,6 +2511,9 @@ impl<'a> Analyzer<'a> {
     /// it reads a variable, a parameter or an iterator. Other expressions
     /// (calls, built-in constants) may be constant in Godot.
     fn surely_not_constant(&mut self, expr: NodeId) -> bool {
+        if self.null_object_operation(expr) == Some(None) {
+            return true;
+        }
         let children: Vec<NodeId> = match self.node(expr).kind.clone() {
             Kind::Identifier { .. } if self.undeclared.contains(&expr) => return true,
             Kind::Identifier {
@@ -3674,6 +3718,14 @@ impl<'a> Analyzer<'a> {
                 vec![usage.to_string(), i.to_string(), ty.to_string()],
             );
         }
+        if value == Variant::NullObject {
+            // `Variant::construct` of a builtin type from an object fails.
+            self.push_error(
+                format!("Failed to convert a value of type \"{value_type}\" to \"{ty}\"."),
+                expr,
+            );
+            return;
+        }
         if value_type.builtin_type == ty.builtin_type {
             self.set_dt(expr, ty.clone());
             return;
@@ -4873,7 +4925,7 @@ impl<'a> Analyzer<'a> {
             // type `type_from_variant` leaves unset, so a weak Variant once
             // `reduce_expression` ends.
             self.p.tree[expr].is_constant = true;
-            self.p.tree[expr].reduced_value = Variant::Nil;
+            self.p.tree[expr].reduced_value = Variant::NullObject;
             self.set_dt(
                 expr,
                 DataType {
@@ -5323,7 +5375,13 @@ impl<'a> Analyzer<'a> {
         {
             self.warn(expr, "INTEGER_DIVISION", vec![]);
         }
-        if self.node(l).is_constant && self.node(r).is_constant {
+        // An object is a shared value: Godot doesn't fold it here.
+        let shared = |v: &Variant| *v == Variant::NullObject;
+        if self.node(l).is_constant
+            && self.node(r).is_constant
+            && !shared(&self.node(l).reduced_value)
+            && !shared(&self.node(r).reduced_value)
+        {
             let (lv, rv) = (
                 self.node(l).reduced_value.clone(),
                 self.node(r).reduced_value.clone(),
