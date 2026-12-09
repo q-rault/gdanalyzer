@@ -7,7 +7,7 @@ name: Alert on failure
 
 on:
   workflow_run:
-    workflows: [ci, differential, Update gdsyntax, Merge gdsyntax PR, Cut release, Publish release]
+    workflows: [ci, differential, Update gdsyntax, Merge automatic PRs, Cut release, Publish release]
     types: [completed]
 
 permissions:
