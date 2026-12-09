@@ -5012,11 +5012,13 @@ impl<'a> Analyzer<'a> {
                 self.set_dt(expr, t);
             }
             Kind::GetNode { use_dollar, .. } => {
-                // `reduce_get_node`'s errors; the type stays unknown.
+                // `reduce_get_node`: a `Node`, once the class is known to
+                // be a node.
                 let c = if use_dollar { '$' } else { '%' };
                 let base = self
                     .current_class
                     .map(|class| self.p.tree.class(class).base_type.clone());
+                let mut t = DataType::unknown();
                 if let Some(base) = base
                     && !base.unknown
                     && !base.native_type.is_empty()
@@ -5026,9 +5028,11 @@ impl<'a> Analyzer<'a> {
                         self.push_error(format!("Cannot use shorthand \"get_node()\" notation (\"{c}\") on a class that isn't a node."), expr);
                     } else if self.static_context {
                         self.push_error(format!("Cannot use shorthand \"get_node()\" notation (\"{c}\") in a static function."), expr);
+                    } else {
+                        t = DataType::native("Node", TypeSource::AnnotatedExplicit);
                     }
                 }
-                self.set_dt(expr, DataType::unknown())
+                self.set_dt(expr, t)
             }
             _ => self.set_dt(expr, DataType::unknown()),
         }
@@ -5437,7 +5441,11 @@ impl<'a> Analyzer<'a> {
                                 self.p.nil_values.insert(id);
                             }
                         }
-                        None => t.unknown = true,
+                        // A constant whose value the port doesn't hold:
+                        // its type, and constant, without the value.
+                        None => {
+                            self.opaque_constants.insert(id);
+                        }
                     }
                 }
             }
@@ -6892,7 +6900,29 @@ impl<'a> Analyzer<'a> {
                 },
             );
         }
-        if base_type.is_variant() || (!base_type.is_hard_type() && !is_self) {
+        // A weak built-in or native type (`var p = PackedVector2Array()`):
+        // Godot looks the method up as on a hard type. Only what it finds
+        // is followed here.
+        let weak_lookup = !is_self
+            && callee.is_some_and(|c| self.weak_base_is_exact(c))
+            && !base_type.is_variant()
+            && !base_type.is_hard_type()
+            && !base_type.is_meta_type
+            && matches!(base_type.kind, TypeKind::Builtin | TypeKind::Native);
+        let weak_fallback = |this: &mut Self| {
+            if Self::is_object(&base_type) {
+                this.set_dt(expr, DataType::unknown())
+            } else {
+                this.set_dt(
+                    expr,
+                    DataType {
+                        kind: TypeKind::Variant,
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        if !weak_lookup && (base_type.is_variant() || (!base_type.is_hard_type() && !is_self)) {
             // A call on a Variant: unsafe, not checked. Godot finds no
             // method on a Variant and warns.
             if base_type.kind == TypeKind::Variant && !is_self && !is_super {
@@ -6943,6 +6973,7 @@ impl<'a> Analyzer<'a> {
         let sig =
             match self.get_function_signature(expr, is_constructor, &base_type, &function_name) {
                 SigLookup::Found(sig) => *sig,
+                _ if weak_lookup => return weak_fallback(self),
                 SigLookup::Unknown => {
                     return self.set_dt(expr, DataType::unknown());
                 }
@@ -7317,7 +7348,37 @@ impl<'a> Analyzer<'a> {
                         );
                         return variant;
                     }
-                    VariantType::Dictionary => return DataType::unknown(),
+                    VariantType::Dictionary if self.opaque_constants.contains(&base) => {
+                        // Godot reads the key of the constant: no value here.
+                        return DataType::unknown();
+                    }
+                    VariantType::Dictionary => {
+                        // Any name is a key: a Variant, or the value type of
+                        // a typed Dictionary with String keys.
+                        if bt.container_element_types.is_empty() {
+                            return variant;
+                        }
+                        let key = bt.get_container_element_type_or_variant(0);
+                        if !(key.is_variant()
+                            || matches!(
+                                key.builtin_type,
+                                VariantType::String | VariantType::StringName
+                            ))
+                        {
+                            // "Cannot find member": not ported.
+                            return DataType::unknown();
+                        }
+                        if bt.container_element_types.len() > 1 {
+                            let mut t = bt.container_element_types[1].clone();
+                            t.type_source = bt.type_source;
+                            return t;
+                        }
+                        return DataType {
+                            kind: TypeKind::Variant,
+                            type_source: TypeSource::Undetected,
+                            ..Default::default()
+                        };
+                    }
                     _ => {}
                 }
                 let Some(info) = self.e.builtins.get(bt.builtin_type.name()) else {
@@ -7379,6 +7440,29 @@ impl<'a> Analyzer<'a> {
                 self.reduce_attribute_in_class(expr, attr, &bt, name, variant)
             }
             _ => DataType::unknown(),
+        }
+    }
+
+    /// Whether the weak type of a call's base (`base.f()`) is the one Godot
+    /// has. Godot turns a weak variable into a Variant after some
+    /// assignments (`downgrade_node_type_source`), which isn't ported: only a
+    /// call's result, or a local variable set once, by a call, is exact.
+    fn weak_base_is_exact(&self, callee: NodeId) -> bool {
+        let Kind::Subscript { base: Some(b), .. } = self.node(callee).kind else {
+            return false;
+        };
+        match &self.node(b).kind {
+            Kind::Call { .. } => true,
+            Kind::Identifier {
+                source: IdentifierSource::LocalVariable,
+                source_node: Some(src),
+                ..
+            } => matches!(
+                &self.node(*src).kind,
+                Kind::Variable { assignments: 1, a, .. }
+                    if a.initializer.is_some_and(|i| matches!(self.node(i).kind, Kind::Call { .. }))
+            ),
+            _ => false,
         }
     }
 
@@ -7476,6 +7560,12 @@ impl<'a> Analyzer<'a> {
         let mut bt = self.dt(base);
         let it = self.dt(index);
         if bt.unknown || !Self::checkable(&bt) || bt.is_meta_type {
+            return DataType::unknown();
+        }
+        if self.opaque_constants.contains(&base)
+            && (self.node(index).is_constant || self.opaque_constants.contains(&index))
+        {
+            // Godot reads the element of the constant: no value here.
             return DataType::unknown();
         }
         if self.node(base).is_constant && self.node(index).is_constant {
