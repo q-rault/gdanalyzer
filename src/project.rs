@@ -50,6 +50,8 @@ pub struct Project {
     singletons: HashSet<String>,
     /// The warning settings of `project.godot`.
     warning_settings: crate::warning::Settings,
+    /// The Godot version the project is made with (`config/features`).
+    godot_version: crate::engine::GodotVersion,
     cache: RefCell<HashMap<String, Slot>>,
 }
 
@@ -69,6 +71,9 @@ impl Project {
             autoloads: gdsyntax::project::read_autoloads(root),
             singletons: read_singletons(root),
             warning_settings: crate::warning::Settings::read(root),
+            godot_version: std::fs::read_to_string(root.join("project.godot"))
+                .map(|text| crate::engine::GodotVersion::of_project_godot(&text))
+                .unwrap_or_default(),
             ..Project::default()
         };
         let mut scripts = Vec::new();
@@ -103,6 +108,18 @@ impl Project {
             }
         }
         project
+    }
+
+    /// The Godot version the project is made with, from `config/features`
+    /// in `project.godot`: its engine API is the one scripts are checked
+    /// against. The latest for a project in memory, unless set.
+    pub fn godot_version(&self) -> crate::engine::GodotVersion {
+        self.godot_version
+    }
+
+    pub fn set_godot_version(&mut self, version: crate::engine::GodotVersion) {
+        self.godot_version = version;
+        self.cache.borrow_mut().clear();
     }
 
     /// The project's warning settings (`debug/gdscript/warnings/*`), to

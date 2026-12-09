@@ -62,12 +62,67 @@ pub struct Engine {
     pub utility_functions: HashMap<String, Method>,
 }
 
-static ENGINE: OnceLock<Engine> = OnceLock::new();
-static DATA: &str = include_str!("../data/engine-4.7.2.json");
+/// The Godot versions whose engine API gdanalyzer has: a project analyzed
+/// for 4.6 doesn't see what 4.7 added, changed or removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum GodotVersion {
+    V4_6,
+    #[default]
+    V4_7,
+}
 
+impl GodotVersion {
+    pub const LATEST: GodotVersion = GodotVersion::V4_7;
+
+    /// The release whose engine API and analyzer gdanalyzer follows.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GodotVersion::V4_6 => "4.6.2",
+            GodotVersion::V4_7 => "4.7.2",
+        }
+    }
+
+    /// The version a project is made with, from `config/features` in its
+    /// `project.godot` (`PackedStringArray("4.6", "Forward Plus")`). Godot
+    /// 4.5 and older get 4.6's API (4.5 is deprecated); a newer or unknown
+    /// version, the latest.
+    pub fn of_project_godot(text: &str) -> GodotVersion {
+        let features = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("config/features="))
+            .unwrap_or("");
+        let version = features.split('"').skip(1).step_by(2).find_map(|f| {
+            let (major, minor) = f.split_once('.')?;
+            Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+        });
+        match version {
+            Some((4, minor)) if minor <= 6 => GodotVersion::V4_6,
+            _ => GodotVersion::LATEST,
+        }
+    }
+}
+
+static ENGINE_4_6: OnceLock<Engine> = OnceLock::new();
+static ENGINE_4_7: OnceLock<Engine> = OnceLock::new();
+static DATA_4_6: &str = include_str!("../data/engine-4.6.2.json");
+static DATA_4_7: &str = include_str!("../data/engine-4.7.2.json");
+
+/// The latest version's engine API.
 pub fn engine() -> &'static Engine {
-    ENGINE.get_or_init(|| {
-        let v: Value = serde_json::from_str(DATA).expect("engine data");
+    engine_for(GodotVersion::LATEST)
+}
+
+/// The engine API of a Godot version.
+pub fn engine_for(version: GodotVersion) -> &'static Engine {
+    match version {
+        GodotVersion::V4_6 => ENGINE_4_6.get_or_init(|| load(DATA_4_6)),
+        GodotVersion::V4_7 => ENGINE_4_7.get_or_init(|| load(DATA_4_7)),
+    }
+}
+
+fn load(data: &str) -> Engine {
+    {
+        let v: Value = serde_json::from_str(data).expect("engine data");
         let s = |v: &Value| v.as_str().unwrap_or("").to_string();
         let method = |v: &Value, has_static: bool| -> Method {
             // [ret, static, args, defaults, vararg, flag] or, for utility
@@ -242,7 +297,7 @@ pub fn engine() -> &'static Engine {
                 })
                 .unwrap_or_default(),
         }
-    })
+    }
 }
 
 impl Engine {

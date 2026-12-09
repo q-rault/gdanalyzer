@@ -53,16 +53,26 @@ ROOT = HERE.parent
 def build_gdcompile(gdcompile_dir: Path) -> Path:
     target = ROOT / "target" / "differential"
     patch = f'patch.crates-io.gdanalyzer.path="{ROOT}"'
-    # The patch rewrites gdcompile's Cargo.lock: put it back afterwards.
+    # A patch is only used when its version meets gdcompile's requirement:
+    # require this checkout's version, and put Cargo.toml and Cargo.lock back
+    # afterwards.
+    version = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(), re.M)[1]
+    manifest = gdcompile_dir / "Cargo.toml"
     lock = gdcompile_dir / "Cargo.lock"
+    saved_manifest = manifest.read_bytes()
     saved = lock.read_bytes() if lock.exists() else None
     try:
-        subprocess.run(
+        manifest.write_text(re.sub(r'^gdanalyzer = "[^"]*"', f'gdanalyzer = "={version}"',
+                                   saved_manifest.decode(), flags=re.M))
+        build = subprocess.run(
             ["cargo", "build", "--quiet", "--release", "--config", patch,
              "--target-dir", str(target)],
-            cwd=gdcompile_dir, check=True,
+            cwd=gdcompile_dir, check=True, capture_output=True, text=True,
         )
+        if "was not used" in build.stderr:
+            sys.exit(f"gdcompile was not built against this checkout:\n{build.stderr}")
     finally:
+        manifest.write_bytes(saved_manifest)
         if saved is not None:
             lock.write_bytes(saved)
     return target / "release" / "gdcompile"
