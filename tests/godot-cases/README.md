@@ -13,6 +13,7 @@ error.
 | `missing-files` | missing autoload scripts and `extends` paths |
 | `failed-inheritance` | analysis stopping after an inheritance error |
 | `external-members` | `Could not resolve external class member` / `class`, once per analysis |
+| `comparison-operands` | `==` and `!=` between types that have no such operator (`1 == "1"`) |
 | `null-object` | a failed `preload`: a null object, not `null` |
 
 Each folder is its own project: several declare the same `class_name`.

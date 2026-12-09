@@ -270,9 +270,13 @@ impl Engine {
     /// not defined for these types.
     pub fn operator_return(&self, op: &str, left: &str, right: &str) -> Option<&str> {
         let k = |r: &str| (left.to_string(), op.to_string(), r.to_string());
+        // The API names Godot's `Variant::NIL` "Variant": an operand that is
+        // `null`, or none for a unary operator. Not any type: `1 == "1"` has
+        // no operator.
+        let nil = right.is_empty() || right == "Nil" || right == "null";
         self.operators
             .get(&k(right))
-            .or_else(|| self.operators.get(&k("Variant")))
+            .or_else(|| nil.then(|| self.operators.get(&k("Variant"))).flatten())
             .map(|s| s.as_str())
     }
 }
