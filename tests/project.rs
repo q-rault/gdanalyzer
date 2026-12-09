@@ -1014,3 +1014,34 @@ fn the_godot_version_comes_from_config_features() {
     );
     assert_eq!(of("[application]\n"), GodotVersion::V4_7);
 }
+
+#[test]
+fn warnings_on_node_paths_dictionary_keys_constants_and_weak_locals() {
+    let source = "extends Node2D
+
+const SIZES: Dictionary = {&\"a\": 1}
+
+
+func takes_int(_v: int) -> void:
+\tpass
+
+
+func f(result: Dictionary, key: StringName) -> void:
+\ttakes_int($A.value)
+\ttakes_int(result.code)
+\ttakes_int(SIZES[key])
+\tvar p = PackedVector2Array()
+\tp.append(Vector2())
+";
+    let p = project(&[("res://a.gd", source)]);
+    let report = check(&p, "res://a.gd");
+    for line in [
+        "~~ WARNING at line 11: (UNSAFE_PROPERTY_ACCESS) The property \"value\" is not present on the inferred type \"Node\" (but may be present on a subtype).",
+        "~~ WARNING at line 11: (UNSAFE_CALL_ARGUMENT) The argument 1 of the function \"takes_int()\" requires the subtype \"int\" but the supertype \"Variant\" was provided.",
+        "~~ WARNING at line 12: (UNSAFE_CALL_ARGUMENT)",
+        "~~ WARNING at line 13: (UNSAFE_CALL_ARGUMENT)",
+        "~~ WARNING at line 15: (RETURN_VALUE_DISCARDED) The function \"append()\" returns a value that will be discarded if not used.",
+    ] {
+        assert!(report.contains(line), "{line}\n{report}");
+    }
+}

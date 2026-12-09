@@ -157,7 +157,7 @@ line where Godot reports none is a false error, and the script exits
 with 1. Warnings are compared the same way, with each project's settings;
 `--all-warnings` turns every one of them on. On the corpus (151 projects,
 682 scripts, Godot 4.7.2): 0 false errors, and 0 false warnings with every
-warning on (5,070 of Godot's 5,207 found).
+warning on (5,198 of Godot's 5,207 found).
 
 ## License
 
