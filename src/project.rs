@@ -48,6 +48,8 @@ pub struct Project {
     /// The autoloads enabled as globals (`*` in `project.godot`): only they
     /// are typed.
     singletons: HashSet<String>,
+    /// The warning settings of `project.godot`.
+    warning_settings: crate::warning::Settings,
     cache: RefCell<HashMap<String, Slot>>,
 }
 
@@ -66,6 +68,7 @@ impl Project {
             root: Some(root.to_path_buf()),
             autoloads: gdsyntax::project::read_autoloads(root),
             singletons: read_singletons(root),
+            warning_settings: crate::warning::Settings::read(root),
             ..Project::default()
         };
         let mut scripts = Vec::new();
@@ -100,6 +103,13 @@ impl Project {
             }
         }
         project
+    }
+
+    /// The project's warning settings (`debug/gdscript/warnings/*`), to
+    /// pass to [`ParsedScript::apply_warning_settings`]. Godot's defaults for
+    /// a project in memory.
+    pub fn warning_settings(&self) -> &crate::warning::Settings {
+        &self.warning_settings
     }
 
     /// Adds (or replaces) a script given in memory, at a `res://` path.

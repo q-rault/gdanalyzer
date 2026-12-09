@@ -17,6 +17,7 @@ pub struct Warning {
     pub code: &'static str,
     pub symbols: Vec<String>,
     pub start_line: i32,
+    pub start_column: i32,
 }
 
 // Annotation target kinds.
@@ -189,11 +190,12 @@ impl ParsedScript {
     }
 
     pub fn push_warning(&mut self, source: NodeId, code: &'static str, symbols: Vec<String>) {
-        let line = self.tree[source].start_line;
+        let node = &self.tree[source];
         self.pending_warnings.push(Warning {
             code,
             symbols,
-            start_line: line,
+            start_line: node.start_line,
+            start_column: node.start_column,
         });
     }
 
@@ -221,6 +223,30 @@ impl ParsedScript {
                 .position(|x| x.start_line > w.start_line)
                 .unwrap_or(self.warnings.len());
             self.warnings.insert(at, w);
+        }
+    }
+
+    /// Applies a project's warning settings to the warnings found, as
+    /// Godot does when it reports them (`push_warning` and
+    /// `apply_pending_warnings`): drops those the project ignores, and turns
+    /// those it sets to "error" into errors. Call it once, after the
+    /// analysis; until then, every warning is kept, as in Godot's tests.
+    pub fn apply_warning_settings(&mut self, settings: &crate::warning::Settings) {
+        if settings.ignores_script(&self.script_path) {
+            self.warnings.clear();
+            return;
+        }
+        for w in std::mem::take(&mut self.warnings) {
+            match settings.level(w.code) {
+                crate::warning::Level::Ignore => {}
+                crate::warning::Level::Warn => self.warnings.push(w),
+                crate::warning::Level::Error => self.errors.push(ParserError {
+                    message: crate::warning::message(w.code, &w.symbols)
+                        + crate::warning::TREATED_AS_ERROR,
+                    start_line: w.start_line,
+                    start_column: w.start_column,
+                }),
+            }
         }
     }
 

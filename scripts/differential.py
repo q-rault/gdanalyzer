@@ -12,6 +12,9 @@ this checkout of gdanalyzer, so local changes are tested.
   line, and Godot may find another one first).
 - Errors only Godot reports are what is left to port; they are counted by
   message, most frequent first.
+- Warnings are compared the same way, by line and warning name, with the
+  project's warning settings: a warning gdanalyzer reports where Godot
+  doesn't is a false warning, a bug too.
 
 Godot's results are cached (they don't change with gdanalyzer), keyed by the
 project's scripts and settings and by the Godot version.
@@ -20,9 +23,13 @@ project's scripts and settings and by the Godot version.
     scripts/differential.py ../lol-clone ../newgame      # local projects
     scripts/differential.py --corpus                     # scripts/corpus.json
     scripts/differential.py --corpus --fetch             # clone what is missing
+    scripts/differential.py --corpus --all-warnings      # every warning on
 
 The small projects of tests/godot-cases, each one a case checked against
 Godot while porting a rule, are always included (unless --no-cases).
+
+--all-warnings checks a copy of each project with every warning set to
+"warn" (the two typing warnings too), to compare them all on real code.
 
 The corpus is cloned into --cache (default ../gdanalyzer-corpus) only with
 --fetch.
@@ -33,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import Counter
@@ -66,7 +74,8 @@ def godot_version(godot: str) -> str:
 
 
 def project_key(project: Path, version: str) -> str:
-    digest = hashlib.sha256(version.encode())
+    # "warnings": results that hold the warnings too.
+    digest = hashlib.sha256(f"{version} warnings".encode())
     for path in sorted(project.rglob("*")):
         if ".godot" in path.parts or not path.is_file():
             continue
@@ -77,8 +86,7 @@ def project_key(project: Path, version: str) -> str:
 
 
 def run(gdcompile: Path, project: Path, fast: bool, godot: str):
-    args = [str(gdcompile), "--project-root", str(project), "--format", "json",
-            "--no-warnings"]
+    args = [str(gdcompile), "--project-root", str(project), "--format", "json"]
     # Addons too: third-party code is more code to compare.
     args += ["."] + (["addons"] if (project / "addons").is_dir() else [])
     if fast:
@@ -92,12 +100,46 @@ def run(gdcompile: Path, project: Path, fast: bool, godot: str):
         return None, out.stderr.strip() or out.stdout.strip()
     if "tool_error" in report:
         return None, report["tool_error"]
+    # A warning the project sets to "error" is an error, named after it.
     errors = {
         (d["file"], d["line"], d["message"])
         for d in report["diagnostics"]
-        if d["rule"] == "gdscript" and d.get("code") == "gdscript-error"
+        if d["rule"] == "gdscript" and d.get("code") != "load-error"
     }
-    return errors, report["files_checked"]
+    warnings = {
+        (d["file"], d["line"], d["code"])
+        for d in report["diagnostics"]
+        if d["rule"] == "gdscript-warning"
+    }
+    return (errors, warnings), report["files_checked"]
+
+
+def with_all_warnings(project: Path, copies: Path) -> Path:
+    """A copy of `project` whose project.godot sets every warning to "warn"."""
+    digest = hashlib.sha256(str(project).encode()).hexdigest()[:12]
+    copy = copies / f"{project.name}-{digest}"
+    if copy.exists():
+        shutil.rmtree(copy)
+    shutil.copytree(project, copy, symlinks=True)
+    text = (copy / "project.godot").read_text()
+    lines = [line for line in text.splitlines()
+             if not line.startswith("gdscript/warnings/")]
+    warnings = ["gdscript/warnings/enable=true",
+                'gdscript/warnings/directory_rules={"res://addons": 0}']
+    warnings += [f"gdscript/warnings/{code}=1" for code in WARNING_CODES]
+    if "[debug]" in lines:
+        at = lines.index("[debug]") + 1
+        lines[at:at] = warnings
+    else:
+        lines += ["", "[debug]", ""] + warnings
+    (copy / "project.godot").write_text("\n".join(lines) + "\n")
+    return copy
+
+
+WARNING_CODES = [
+    code.lower() for code in re.findall(
+        r'"([A-Z_]+)",', (ROOT / "src" / "warning.rs").read_text().split("pub const CODES")[1].split("];")[0])
+]
 
 
 def shape(message: str) -> str:
@@ -138,7 +180,9 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, default=ROOT.parent / "gdanalyzer-corpus")
     parser.add_argument("--gdcompile-dir", type=Path, default=ROOT.parent / "gdcompile")
     parser.add_argument("--list-missed", action="store_true",
-                        help="list each error only Godot reports, with its place")
+                        help="list each error and warning only Godot reports, with its place")
+    parser.add_argument("--all-warnings", action="store_true",
+                        help="set every warning to \"warn\" in a copy of each project")
     parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
     args = parser.parse_args()
@@ -152,12 +196,18 @@ def main() -> int:
     if not projects:
         parser.error("no project: name local projects, or pass --corpus")
 
+    if args.all_warnings:
+        copies = args.cache / "all-warnings"
+        copies.mkdir(parents=True, exist_ok=True)
+        projects = [with_all_warnings(p, copies) for p in projects]
+
     gdcompile = build_gdcompile(args.gdcompile_dir)
     version = godot_version(args.godot)
     results = args.cache / "godot-results"
     results.mkdir(parents=True, exist_ok=True)
 
     false_errors, other_message, missed = [], [], Counter()
+    false_warnings, other_warnings, missed_warnings = [], [], Counter()
     missed_list = []
     totals = Counter()
     for project in projects:
@@ -166,22 +216,26 @@ def main() -> int:
             saved = json.loads(cached.read_text())
             # A project Godot could not check (a crash or a timeout) is not
             # tried again.
-            if isinstance(saved, dict):
+            if "failed" in saved:
                 print(f"{project}: Godot failed before: {saved['failed']}")
                 continue
-            godot = {tuple(e) for e in saved}
+            godot = {tuple(e) for e in saved["errors"]}
+            godot_warnings = {tuple(w) for w in saved["warnings"]}
         else:
-            godot, info = run(gdcompile, project, False, args.godot)
-            if godot is None:
+            found, info = run(gdcompile, project, False, args.godot)
+            if found is None:
                 reason = info.splitlines()[-1] if info else "?"
                 print(f"{project}: Godot failed: {reason}")
                 cached.write_text(json.dumps({"failed": reason}))
                 continue
-            cached.write_text(json.dumps(sorted(godot)))
-        fast, info = run(gdcompile, project, True, args.godot)
-        if fast is None:
+            godot, godot_warnings = found
+            cached.write_text(json.dumps({"errors": sorted(godot),
+                                          "warnings": sorted(godot_warnings)}))
+        found, info = run(gdcompile, project, True, args.godot)
+        if found is None:
             print(f"{project}: gdcompile --fast failed: {info}")
             continue
+        fast, fast_warnings = found
         totals["projects"] += 1
         totals["scripts"] += info
         totals["godot"] += len(godot)
@@ -195,6 +249,19 @@ def main() -> int:
         for error in sorted(godot - fast):
             missed[shape(error[2])] += 1
             missed_list.append((project, error))
+        totals["godot warnings"] += len(godot_warnings)
+        totals["both warnings"] += len(godot_warnings & fast_warnings)
+        godot_warning_lines = {(file, line) for file, line, _ in godot_warnings}
+        for warning in sorted(fast_warnings - godot_warnings):
+            # gdcompile keeps the first warning of a line: another one there
+            # is one Godot reports first, and gdanalyzer misses.
+            if warning[:2] in godot_warning_lines:
+                other_warnings.append((project, warning))
+            else:
+                false_warnings.append((project, warning))
+        for warning in sorted(godot_warnings - fast_warnings):
+            missed_warnings[warning[2]] += 1
+            missed_list.append((project, warning))
 
     print(f"{totals['projects']} projects, {totals['scripts']} scripts: "
           f"Godot reports {totals['godot']} errors, gdanalyzer {totals['both']} of them, "
@@ -204,14 +271,26 @@ def main() -> int:
         print(f"FALSE ERROR {project}/{file}:{line}: {message}")
     for project, (file, line, message) in other_message:
         print(f"other message {project}/{file}:{line}: {message}")
+    print(f"Warnings: Godot reports {totals['godot warnings']}, "
+          f"gdanalyzer {totals['both warnings']} of them, "
+          f"and {len(false_warnings)} false warning(s); "
+          f"{len(other_warnings)} other warning(s) on a line Godot reports.")
+    for project, (file, line, code) in false_warnings:
+        print(f"FALSE WARNING {project}/{file}:{line}: {code}")
+    for project, (file, line, code) in other_warnings:
+        print(f"other warning {project}/{file}:{line}: {code}")
+    if missed_warnings:
+        print(f"\nMissed warnings ({sum(missed_warnings.values())}):")
+        for code, n in missed_warnings.most_common(args.top):
+            print(f"{n:6}  {code}")
     if missed:
         print(f"\nMissed, by kind ({sum(missed.values())}):")
         for message, n in missed.most_common(args.top):
             print(f"{n:6}  {message}")
     if args.list_missed:
-        for project, (file, line, message) in missed_list:
+        for project, (file, line, message) in sorted(missed_list):
             print(f"missed {project.name}/{file}:{line}: {message}")
-    return 1 if false_errors else 0
+    return 1 if false_errors or false_warnings else 0
 
 
 if __name__ == "__main__":

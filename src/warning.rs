@@ -123,3 +123,217 @@ pub const CODES: &[&str] = &[
 pub fn is_code(code: &str) -> bool {
     CODES.contains(&code)
 }
+
+/// How a project treats a warning: `debug/gdscript/warnings/<name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ignore,
+    Warn,
+    Error,
+}
+
+/// The level of a warning in a project that doesn't set it
+/// (`default_warning_levels` in `gdscript_warning.h`).
+pub fn default_level(code: &str) -> Level {
+    match code {
+        "UNTYPED_DECLARATION"
+        | "INFERRED_DECLARATION"
+        | "UNSAFE_PROPERTY_ACCESS"
+        | "UNSAFE_METHOD_ACCESS"
+        | "UNSAFE_CAST"
+        | "UNSAFE_CALL_ARGUMENT"
+        | "RETURN_VALUE_DISCARDED"
+        | "MISSING_AWAIT" => Level::Ignore,
+        "INFERENCE_ON_VARIANT"
+        | "NATIVE_METHOD_OVERRIDE"
+        | "GET_NODE_DEFAULT_WITHOUT_ONREADY"
+        | "ONREADY_WITH_EXPORT" => Level::Error,
+        _ => Level::Warn,
+    }
+}
+
+/// What Godot appends to a warning it reports as an error.
+pub const TREATED_AS_ERROR: &str = " (Warning treated as error.)";
+
+/// A project's warning settings, as `GDScriptParser::update_project_settings`
+/// reads them from `project.godot`.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// `debug/gdscript/warnings/enable`.
+    pub enabled: bool,
+    /// The levels the project sets, by code.
+    levels: std::collections::HashMap<&'static str, Level>,
+    /// `debug/gdscript/warnings/directory_rules`: folder (with a trailing
+    /// slash) and whether its scripts are excluded, deepest folders first.
+    directory_rules: Vec<(String, bool)>,
+}
+
+impl Default for Settings {
+    /// A project that sets nothing.
+    fn default() -> Self {
+        Settings {
+            enabled: true,
+            levels: Default::default(),
+            directory_rules: vec![("res://addons/".into(), true)],
+        }
+    }
+}
+
+impl Settings {
+    /// The settings of the `project.godot` in `root`, or the defaults.
+    pub fn read(root: &std::path::Path) -> Settings {
+        std::fs::read_to_string(root.join("project.godot"))
+            .map(|text| Settings::parse(&text))
+            .unwrap_or_default()
+    }
+
+    /// The settings of a `project.godot`'s text.
+    pub fn parse(project_godot: &str) -> Settings {
+        let mut settings = Settings::default();
+        let mut rules: Option<Vec<(String, bool)>> = None;
+        let mut exclude_addons: Option<bool> = None;
+        let mut in_debug = false;
+        let mut lines = project_godot.lines();
+        while let Some(line) = lines.next() {
+            let line = line.trim();
+            if line.starts_with('[') {
+                in_debug = line == "[debug]";
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let Some(name) = key.trim().strip_prefix("gdscript/warnings/") else {
+                continue;
+            };
+            if !in_debug {
+                continue;
+            }
+            let mut value = value.trim().to_string();
+            // A dictionary may span lines.
+            if value.starts_with('{') {
+                while !value.contains('}') {
+                    let Some(next) = lines.next() else { break };
+                    value.push_str(next.trim());
+                }
+            }
+            match name {
+                "enable" => settings.enabled = value != "false",
+                "exclude_addons" => exclude_addons = Some(value != "false"),
+                "directory_rules" => rules = Some(parse_rules(&value)),
+                _ => {
+                    let code = name.to_ascii_uppercase();
+                    // Godot reads the level as an int: `false` (Godot 3's
+                    // style) is 0, `true` is 1.
+                    let level = match value.as_str() {
+                        "false" => Ok(0),
+                        "true" => Ok(1),
+                        _ => value.parse::<u8>(),
+                    };
+                    let (Some(code), Ok(level)) = (CODES.iter().find(|c| **c == code), level)
+                    else {
+                        continue;
+                    };
+                    let level = match level {
+                        0 => Level::Ignore,
+                        1 => Level::Warn,
+                        _ => Level::Error,
+                    };
+                    settings.levels.insert(code, level);
+                }
+            }
+        }
+        let mut rules = rules.unwrap_or_else(|| settings.directory_rules.clone());
+        // Godot 4.5's setting, which 4.6 turns into a rule.
+        if let Some(exclude) = exclude_addons {
+            rules.retain(|(dir, _)| dir != "res://addons/");
+            rules.push(("res://addons/".into(), exclude));
+        }
+        // Deepest first; a stable sort keeps the file's order otherwise.
+        rules.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.matches('/').count()));
+        settings.directory_rules = rules;
+        settings
+    }
+
+    /// The level of a warning.
+    pub fn level(&self, code: &str) -> Level {
+        self.levels
+            .get(code)
+            .copied()
+            .unwrap_or_else(|| default_level(code))
+    }
+
+    /// Whether the script at a `res://` path reports no warning at all.
+    pub fn ignores_script(&self, path: &str) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        self.directory_rules
+            .iter()
+            .find(|(dir, _)| path.starts_with(dir.as_str()))
+            .is_some_and(|(_, exclude)| *exclude)
+    }
+}
+
+/// `{ "res://addons": 0, "res://addons/mine": 1 }`: 0 excludes, 1 includes.
+fn parse_rules(value: &str) -> Vec<(String, bool)> {
+    let inner = value.trim().trim_start_matches('{').trim_end_matches('}');
+    inner
+        .split(',')
+        .filter_map(|pair| {
+            let (dir, decision) = pair.rsplit_once(':')?;
+            let mut dir = dir.trim().trim_matches('"').to_string();
+            if !dir.starts_with("res://") {
+                return None;
+            }
+            if !dir.ends_with('/') {
+                dir.push('/');
+            }
+            match decision.trim() {
+                "0" => Some((dir, true)),
+                "1" => Some((dir, false)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_godot() {
+        let s = Settings::default();
+        assert_eq!(s.level("UNUSED_VARIABLE"), Level::Warn);
+        assert_eq!(s.level("UNTYPED_DECLARATION"), Level::Ignore);
+        assert_eq!(s.level("ONREADY_WITH_EXPORT"), Level::Error);
+        assert!(s.ignores_script("res://addons/a/b.gd"));
+        assert!(!s.ignores_script("res://player.gd"));
+    }
+
+    #[test]
+    fn reads_project_godot() {
+        let s = Settings::parse(
+            "[application]\n\nconfig/name=\"x\"\n\n[debug]\n\ngdscript/warnings/unused_variable=2\ngdscript/warnings/untyped_declaration=1\ngdscript/warnings/integer_division=0\ngdscript/warnings/directory_rules={\n\"res://addons\": 0,\n\"res://addons/mine\": 1\n}\n",
+        );
+        assert_eq!(s.level("UNUSED_VARIABLE"), Level::Error);
+        assert_eq!(s.level("UNTYPED_DECLARATION"), Level::Warn);
+        assert_eq!(s.level("INTEGER_DIVISION"), Level::Ignore);
+        assert!(s.ignores_script("res://addons/other/a.gd"));
+        assert!(!s.ignores_script("res://addons/mine/a.gd"));
+    }
+
+    #[test]
+    fn reads_godot_4_5_exclude_addons_and_enable() {
+        let s = Settings::parse("[debug]\ngdscript/warnings/exclude_addons=false\n");
+        assert!(!s.ignores_script("res://addons/a.gd"));
+        let s = Settings::parse(
+            "[debug]\ngdscript/warnings/shadowed_variable=false\ngdscript/warnings/untyped_declaration=true\n",
+        );
+        assert_eq!(s.level("SHADOWED_VARIABLE"), Level::Ignore);
+        assert_eq!(s.level("UNTYPED_DECLARATION"), Level::Warn);
+        let s = Settings::parse("[debug]\ngdscript/warnings/enable=false\n");
+        assert!(s.ignores_script("res://player.gd"));
+    }
+}

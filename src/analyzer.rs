@@ -2023,6 +2023,9 @@ impl<'a> Analyzer<'a> {
             if let Some(spec) = self.assignable(param).and_then(|a| a.datatype_specifier) {
                 let t = self.resolve_datatype(spec);
                 self.set_dt(param, Self::type_from_metatype(&t));
+            } else if let Some(a) = self.assignable(param) {
+                let name = self.name(a.identifier);
+                self.warn(param, "UNTYPED_DECLARATION", vec!["Parameter".into(), name]);
             }
         }
     }
@@ -3615,6 +3618,37 @@ impl<'a> Analyzer<'a> {
         {
             self.warn(node, "ENUM_VARIABLE_WITHOUT_DEFAULT", vec![name.clone()]);
         }
+        if !has_specified {
+            let declaration = if is_constant {
+                "Constant"
+            } else if is_parameter {
+                "Parameter"
+            } else {
+                "Variable"
+            };
+            if a.infer_datatype || is_constant {
+                // No warning on a type import (`const Enemy = preload(...)`),
+                // whose type can't be written; unknown when the value's type is.
+                let import = match a.initializer.filter(|_| is_constant).map(|i| self.dt(i)) {
+                    Some(t) if t.unknown => None,
+                    Some(t) => Some(t.is_meta_type),
+                    None => Some(false),
+                };
+                if import == Some(false) {
+                    self.warn(
+                        node,
+                        "INFERRED_DECLARATION",
+                        vec![declaration.into(), name.clone()],
+                    );
+                }
+            } else {
+                self.warn(
+                    node,
+                    "UNTYPED_DECLARATION",
+                    vec![declaration.into(), name.clone()],
+                );
+            }
+        }
         ty.is_constant = is_constant;
         ty.is_read_only = false;
         self.set_dt(node, ty);
@@ -4032,6 +4066,19 @@ impl<'a> Analyzer<'a> {
             self.is_shadowing(a.identifier, "function parameter", true);
         }
         if let Some(rest) = fd.rest_parameter
+            && self
+                .assignable(rest)
+                .is_some_and(|a| a.datatype_specifier.is_none())
+        {
+            let a = self.assignable(rest).unwrap();
+            let rest_name = self.name(a.identifier);
+            self.warn(
+                rest,
+                "UNTYPED_DECLARATION",
+                vec!["Parameter".into(), rest_name],
+            );
+        }
+        if let Some(rest) = fd.rest_parameter
             && let Some(spec) = self.assignable(rest).and_then(|a| a.datatype_specifier)
         {
             let t = self.dt(rest);
@@ -4086,6 +4133,13 @@ impl<'a> Analyzer<'a> {
         let is_constructor = function_name == "_init" || function_name == "_static_init";
         if !is_lambda && !is_constructor && !self.p.has_syntax_errors && !fd.broken_signature {
             self.check_parent_signature(f, &fd, &function_name);
+        }
+        if fd.return_type.is_none() {
+            self.warn(
+                f,
+                "UNTYPED_DECLARATION",
+                vec!["Function".into(), visible.clone()],
+            );
         }
         self.resolving.remove(&f);
         self.current_function = prev_function;
@@ -4502,6 +4556,14 @@ impl<'a> Analyzer<'a> {
                     if let Some(spec) = datatype_specifier {
                         let specified = self.resolve_datatype_or_bad(spec);
                         t = self.check_for_variable(list, &variable_type, &specified, spec);
+                    } else if !variable_type.unknown {
+                        let code = if variable_type.is_hard_type() {
+                            "INFERRED_DECLARATION"
+                        } else {
+                            "UNTYPED_DECLARATION"
+                        };
+                        let name = self.name(v);
+                        self.warn(v, code, vec!["\"for\" iterator variable".into(), name]);
                     }
                     self.set_dt(v, t);
                     self.is_shadowing(v, "\"for\" iterator variable", true);

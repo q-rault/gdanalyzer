@@ -89,7 +89,13 @@ pub fn report_like_godot_tests(parser: &script::ParsedScript, parsed: bool) -> S
         return out;
     }
     let mut out = String::from("GDTEST_OK\n");
-    for w in &parser.warnings {
+    // Godot's test runner sets every warning to "warn", but these two.
+    let ignored = ["UNTYPED_DECLARATION", "INFERRED_DECLARATION"];
+    for w in parser
+        .warnings
+        .iter()
+        .filter(|w| !ignored.contains(&w.code))
+    {
         out += &format!(
             "~~ WARNING at line {}: ({}) {}\n",
             w.start_line,

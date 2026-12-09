@@ -71,6 +71,19 @@ script knows other scripts' `class_name`s by name only
 (`analyzer::set_global_classes`); `project::Project` analyzes a whole
 project, with its script classes, autoloads and resources.
 
+`script.warnings` holds every warning, as Godot's tests print them. To
+report them as Godot does in a project, apply its settings
+(`debug/gdscript/warnings/*` in `project.godot`): ignored warnings go,
+those set to "error" become errors, and excluded folders report none.
+
+```rust,ignore
+let project = gdanalyzer::project::Project::open(root);
+let (mut script, parsed) = project.analyze_source(&source, "res://player.gd");
+if parsed {
+    script.apply_warning_settings(project.warning_settings());
+}
+```
+
 ### Inferred types
 
 `inferred::declarations` lists the declarations written without a type
@@ -129,7 +142,10 @@ On real projects, `just differential ../my-game` compares gdanalyzer with
 Godot through gdcompile (`gdcompile` and `gdcompile --fast`, built from
 `../gdcompile` against this checkout): any error gdanalyzer reports on a
 line where Godot reports none is a false error, and the script exits
-with 1.
+with 1. Warnings are compared the same way, with each project's settings;
+`--all-warnings` turns every one of them on. On the corpus (151 projects,
+682 scripts, Godot 4.7.2): 0 false errors, and 0 false warnings with every
+warning on (5,070 of Godot's 5,207 found).
 
 ## License
 
