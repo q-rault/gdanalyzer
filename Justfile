@@ -24,3 +24,8 @@ lowering-dump out *folders="../gdsyntax/tests/godot":
 # ../my-game`, or `just differential --corpus` for scripts/corpus.json.
 differential *args:
     python3 scripts/differential.py {{args}}
+
+# The same, on copies of the projects with mistakes put in their scripts
+# (scripts/mutate.py): `just mutate ../my-game`.
+mutate *args:
+    python3 scripts/mutate.py {{args}}

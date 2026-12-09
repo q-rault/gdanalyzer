@@ -1,0 +1,80 @@
+{
+  "gdanalyzer": "0.8.2",
+  "godot": "4.7.2",
+  "date": "2026-12-09",
+  "corpus": {
+    "projects": 149,
+    "scripts": 483
+  },
+  "errors": {
+    "godot": 244,
+    "found": 244,
+    "false": 0,
+    "other_message": 0
+  },
+  "missed_errors": [],
+  "warnings": {
+    "godot": 2828,
+    "found": 2821,
+    "false": 0
+  },
+  "missed_warnings": [
+    {
+      "code": "inferred-declaration",
+      "count": 3
+    },
+    {
+      "code": "unsafe-call-argument",
+      "count": 2
+    },
+    {
+      "code": "untyped-declaration",
+      "count": 1
+    },
+    {
+      "code": "return-value-discarded",
+      "count": 1
+    }
+  ],
+  "mutations": {
+    "rounds": 3,
+    "by_mutation": {
+      "missing-method": {
+        "same message": 64,
+        "other message": 46,
+        "missed": 3,
+        "harmless": 93
+      },
+      "undeclared-local": {
+        "same message": 165,
+        "harmless": 5
+      },
+      "wrong-variable-type": {
+        "same message": 82,
+        "other message": 23
+      },
+      "wrong-return-type": {
+        "same message": 248,
+        "other message": 1
+      },
+      "argument-too-few": {
+        "same message": 75,
+        "harmless": 19,
+        "missed": 4
+      },
+      "argument-too-many": {
+        "same message": 112,
+        "harmless": 64
+      },
+      "wrong-argument-type": {
+        "same message": 73,
+        "missed": 1,
+        "harmless": 14
+      }
+    },
+    "godot_errors": 897,
+    "found": 889,
+    "same_message": 819,
+    "false": 0
+  }
+}

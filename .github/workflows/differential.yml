@@ -1,7 +1,11 @@
 # Every week, gdanalyzer against Godot on the projects of scripts/corpus.json
 # (scripts/differential.py --corpus): fails on any false error, an error
 # gdanalyzer reports on a line where Godot reports none. The summary also
-# counts the errors of Godot gdanalyzer finds, to follow the gap.
+# counts the errors of Godot gdanalyzer finds, to follow the gap. Then the
+# same projects with mistakes put in their scripts (scripts/mutate.py): the
+# errors real code rarely has. The totals go to docs/fidelity.json, in a
+# PR merged once CI passes (merge-update-gdsyntax.yml): the GDSuite docs'
+# "How close to Godot" page is generated from it.
 name: differential
 
 on:
@@ -10,7 +14,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
 
 env:
   GODOT_VERSION: '4.7.2'
@@ -46,10 +51,47 @@ jobs:
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/differential.py --corpus --fetch | tee "$RUNNER_TEMP/differential.txt"
+          python3 scripts/differential.py --corpus --fetch --json "$RUNNER_TEMP/errors.json" \
+            | tee "$RUNNER_TEMP/differential.txt"
+      - name: Compare with Godot, every warning on
+        if: always()
+        working-directory: gdanalyzer
+        run: |
+          set -o pipefail
+          python3 scripts/differential.py --corpus --all-warnings --json "$RUNNER_TEMP/warnings.json" \
+            | tee "$RUNNER_TEMP/warnings.txt"
+      - name: Compare with Godot on mutated scripts
+        if: always()
+        working-directory: gdanalyzer
+        run: |
+          set -o pipefail
+          python3 scripts/mutate.py --corpus --rounds 3 --json "$RUNNER_TEMP/mutations.json" \
+            | tee "$RUNNER_TEMP/mutate.txt"
       - name: Summary
         if: always()
         run: |
-          if [ -f "$RUNNER_TEMP/differential.txt" ]; then
-            { echo '```'; head -c 60000 "$RUNNER_TEMP/differential.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for f in differential warnings mutate; do
+            if [ -f "$RUNNER_TEMP/$f.txt" ]; then
+              { echo "### $f"; echo '```'; head -c 30000 "$RUNNER_TEMP/$f.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      # Only when every bench passed: no false error, no false warning.
+      - name: Write docs/fidelity.json
+        working-directory: gdanalyzer
+        run: |
+          python3 scripts/fidelity.py --errors "$RUNNER_TEMP/errors.json" \
+            --warnings "$RUNNER_TEMP/warnings.json" --mutations "$RUNNER_TEMP/mutations.json"
+      - name: Open or update the PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          path: gdanalyzer
+          token: ${{ secrets.DEPENDENCY_PR_TOKEN || github.token }}
+          branch: auto/fidelity
+          base: main
+          title: Update how close gdanalyzer is to Godot
+          body: The weekly benches' totals (differential.yml), for the GDSuite docs' "How close to Godot" page.
+          commit-message: Update docs/fidelity.json
+          author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          committer: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
+          add-paths: docs/fidelity.json
+          delete-branch: true
