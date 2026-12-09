@@ -15,6 +15,7 @@ error.
 | `external-members` | `Could not resolve external class member` / `class`, once per analysis |
 | `comparison-operands` | `==` and `!=` between types that have no such operator (`1 == "1"`) |
 | `null-object` | a failed `preload`: a null object, not `null` |
+| `constant-calls` | built-in constructors and math functions on constants: Godot calls them while analyzing (`Vector2(1.0)`, `String(1)`, `maxf(1.0)`) |
 
 Each folder is its own project: several declare the same `class_name`.
 Godot's results are cached by the bench; `.godot/` is not committed.

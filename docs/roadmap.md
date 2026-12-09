@@ -56,9 +56,9 @@ milliseconds, with no Godot.
   reported at once; Godot runs only for what gdanalyzer doesn't cover
   (shaders, resources, warnings set by the project), or not at all when
   the project has none.
-- Warnings: read the project's warning settings (`debug/gdscript/
-  warnings/*` in `project.godot`) and report what Godot would at those
-  levels.
+- Done: warnings. The project's settings (`debug/gdscript/warnings/*`
+  in `project.godot`, directory rules included) set each warning's
+  level; one set to "error" is reported as an error, with Godot's suffix.
 
 ### 2. Showing inferred types, adding a type on request
 
@@ -78,8 +78,10 @@ and a type is written only when the user asks for it.
   with the type would have an error (a later `x = "a"`). Other scripts
   are not checked again. On lol-clone, all 1,034 types it accepted, added
   together, gave Godot no new error.
-- Next: a language server's inlay hints, hover and code action on top of
-  it; a selection at once; functions' inferred return types.
+- Done: a language server, `gdsuite lsp` (in gdsuite): errors and
+  warnings as you type, the inferred type on hover and as an inlay hint,
+  and **Add the type** as a code action.
+- Next: a selection at once; functions' inferred return types.
 
 ### 3. Autoloads and non-GDScript resources
 
@@ -115,7 +117,27 @@ error is now in code they don't exercise.
   nested projects: 197 of Godot's 254 errors, no false error. Left to
   port, by frequency: Godot's errors on operands typed `Nil` after an
   undeclared name, and `extends` of a missing path.
-- Left: a scheduled CI job (it needs Godot and the corpus).
+- Done: warnings. With `--all-warnings`, every warning on: on the corpus
+  (149 projects, 483 scripts, Godot 4.7.2), 2,821 of Godot's 2,828
+  warnings found, no false error and no false warning.
+  `docs/fidelity.json` holds the latest weekly numbers.
+- Done: a scheduled CI job (`differential.yml`).
+- Done: a semantic bench, `scripts/mutate.py` (`just mutate`). Real
+  projects are mostly correct code, so they exercise few errors: it puts
+  one mistake in each of some scripts (a misspelled method or variable, a
+  wrong type, an argument too many or too few, a string for a number) and
+  compares with Godot script by script. Its first run found that calls
+  on constants (`Vector2(1.0)`, `maxf(1.0)`), which Godot evaluates while
+  analyzing, weren't checked: on lol-clone, 94.5% of the mutated lines
+  Godot rejects were found, 99.6% since (99.1% on the corpus).
+
+### 5. Godot versions
+
+- Done: the engine API of Godot 4.6.2 and 4.7.2
+  (`engine::GodotVersion`), picked from `project.godot`'s
+  `config/features`; warnings 4.7 added are not reported for 4.6. A
+  scheduled job (`engine-data.yml`) checks the data against each
+  release's `extension_api.json`.
 
 ## What is ported
 
@@ -153,4 +175,10 @@ error is now in code they don't exercise.
   constants as types; abstract native classes; cyclic references, within
   a script and through a member of another script.
 
-Not ported yet: scene autoloads as types, the values of resources.
+Not ported yet: scene autoloads as types, the values of resources, a
+constant built from a packed array's constructor (`const A :=
+PackedInt32Array([1, 2])`, not a constant expression for Godot), the
+`REDUNDANT_STATIC_UNLOAD` and `DEPRECATED_KEYWORD` warnings, and Godot's
+downgrade of a weakly typed member to `Variant`
+(`downgrade_node_type_source`): methods are looked up on a weak base only
+when it is exactly known.

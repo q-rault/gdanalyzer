@@ -155,9 +155,16 @@ Godot through gdcompile (`gdcompile` and `gdcompile --fast`, built from
 `../gdcompile` against this checkout): any error gdanalyzer reports on a
 line where Godot reports none is a false error, and the script exits
 with 1. Warnings are compared the same way, with each project's settings;
-`--all-warnings` turns every one of them on. On the corpus (151 projects,
-682 scripts, Godot 4.7.2): 0 false errors, and 0 false warnings with every
-warning on (5,198 of Godot's 5,207 found).
+`--all-warnings` turns every one of them on. On the corpus (149 projects,
+483 scripts, Godot 4.7.2): all 244 of Godot's errors found, 0 false
+errors, and 0 false warnings with every warning on (2,821 of Godot's 2,828
+found). `docs/fidelity.json` holds the latest weekly numbers.
+
+Real code is mostly correct, so it exercises few errors. `just mutate
+../my-game` checks copies of the projects with one mistake put in each of
+some of their scripts (a misspelled method or variable, a wrong type, an
+argument too many or too few...), script by script against Godot; it also
+fails on a false error. CI runs both on the corpus every week.
 
 ## License
 

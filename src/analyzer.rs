@@ -6503,7 +6503,44 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    /// A built-in type's constructor call: `Vector2(1, 2)`.
+    /// `Variant::call_utility_function` on constants checks the argument
+    /// count first, with the same messages as `validate_call_arg`. Whether
+    /// the count is right.
+    fn utility_argument_count_on_constants(
+        &mut self,
+        call: NodeId,
+        function_name: &str,
+        sig: &Sig,
+        arguments: &[NodeId],
+    ) -> bool {
+        if sig.vararg {
+            return true;
+        }
+        let expected = sig.params.len();
+        let required = expected.saturating_sub(sig.defaults);
+        if arguments.len() < required {
+            self.push_error(
+                format!(
+                    "Too few arguments for \"{function_name}()\" call. Expected at least {required} but received {}.",
+                    arguments.len()
+                ),
+                call,
+            );
+            return false;
+        }
+        if arguments.len() > expected {
+            self.push_error(
+                format!(
+                    "Too many arguments for \"{function_name}()\" call. Expected at most {expected} but received {}.",
+                    arguments.len()
+                ),
+                call,
+            );
+            return false;
+        }
+        true
+    }
+
     /// The checks Godot's utility functions make when called on constants
     /// (the call itself, while analyzing), for those whose outcome only
     /// depends on the arguments' types. Whether the call succeeds.
@@ -6595,6 +6632,59 @@ impl<'a> Analyzer<'a> {
         );
     }
 
+    /// `Variant::construct` on constant arguments of known built-in types:
+    /// a constructor with as many arguments, each of which converts
+    /// strictly, or "No constructor matches". (Nil arguments are
+    /// [`Self::construct_with_nil_constants`]'s.)
+    fn construct_on_constants(
+        &mut self,
+        call: NodeId,
+        builtin: VariantType,
+        function_name: &str,
+        types: &[DataType],
+    ) {
+        let known = |t: &DataType| {
+            !t.unknown
+                && t.kind == TypeKind::Builtin
+                && !t.is_meta_type
+                && t.builtin_type != VariantType::Nil
+        };
+        if types.is_empty() || !types.iter().all(known) {
+            return;
+        }
+        if types.len() == 1 && types[0].builtin_type == builtin {
+            return;
+        }
+        let Some(info) = self.e.builtins.get(builtin.name()) else {
+            return;
+        };
+        let matches = info.constructors.iter().any(|ctor| {
+            ctor.len() == types.len()
+                && ctor
+                    .iter()
+                    .zip(types)
+                    .all(|(par, arg)| match VariantType::from_name(par) {
+                        Some(to) => can_convert_strict(arg.builtin_type, to),
+                        // "Variant" and the like take anything.
+                        None => true,
+                    })
+        });
+        if matches {
+            return;
+        }
+        let signature: Vec<String> = types
+            .iter()
+            .map(|t| t.builtin_type.name().to_string())
+            .collect();
+        self.push_error(
+            format!(
+                "No constructor of \"{function_name}\" matches the signature \"{function_name}({})\".",
+                signature.join(", ")
+            ),
+            call,
+        );
+    }
+
     fn reduce_builtin_constructor(
         &mut self,
         call: NodeId,
@@ -6607,6 +6697,7 @@ impl<'a> Analyzer<'a> {
         let types: Vec<DataType> = arguments.iter().map(|a| self.dt(*a)).collect();
         if all_constant && !is_type_shared(builtin) {
             self.construct_with_nil_constants(call, builtin, function_name, arguments, &types);
+            self.construct_on_constants(call, builtin, function_name, &types);
         }
         if all_constant || types.iter().any(|t| t.unknown || !Self::checkable(t)) {
             // Godot constructs constant values while analyzing: not ported.
@@ -6807,6 +6898,13 @@ impl<'a> Analyzer<'a> {
                 };
                 if !(all_constant && is_const_function) {
                     self.validate_call_arg(expr, &function_name, &sig, &arguments);
+                } else if !self.utility_argument_count_on_constants(
+                    expr,
+                    &function_name,
+                    &sig,
+                    &arguments,
+                ) {
+                    // Godot calls it, which fails on the argument count.
                 } else if self.call_utility_on_constants(&function_name, &arguments) {
                     self.opaque_constants.insert(expr);
                 }

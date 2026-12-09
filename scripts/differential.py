@@ -195,6 +195,7 @@ def main() -> int:
                         help="set every warning to \"warn\" in a copy of each project")
     parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
+    parser.add_argument("--json", type=Path, help="write the totals as JSON")
     args = parser.parse_args()
 
     # Nested projects included: each folder with a project.godot.
@@ -297,6 +298,17 @@ def main() -> int:
         print(f"\nMissed, by kind ({sum(missed.values())}):")
         for message, n in missed.most_common(args.top):
             print(f"{n:6}  {message}")
+    if args.json:
+        args.json.write_text(json.dumps({
+            "godot": version, "projects": totals["projects"], "scripts": totals["scripts"],
+            "all_warnings": args.all_warnings,
+            "errors": {"godot": totals["godot"], "found": totals["both"],
+                       "false": len(false_errors), "other_message": len(other_message)},
+            "warnings": {"godot": totals["godot warnings"], "found": totals["both warnings"],
+                         "false": len(false_warnings)},
+            "missed_errors": [{"message": m, "count": n} for m, n in missed.most_common(args.top)],
+            "missed_warnings": [{"code": c, "count": n} for c, n in missed_warnings.most_common(args.top)],
+        }, indent=2) + "\n")
     if args.list_missed:
         for project, (file, line, message) in sorted(missed_list):
             print(f"missed {project.name}/{file}:{line}: {message}")
