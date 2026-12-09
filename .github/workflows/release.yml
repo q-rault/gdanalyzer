@@ -58,3 +58,34 @@ jobs:
           generate_release_notes: true
           # v1.0.0-rc.1 and the like are prereleases: never marked "Latest".
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  notify-dependents:
+    name: Ask gdcompile, gdhealth and gdsuite to update gdanalyzer
+    needs: release
+    # They follow stable releases only.
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+
+    steps:
+      # Starts Update gdanalyzer (update-gdanalyzer.yml) in each repository
+      # that uses gdanalyzer, which opens or updates its PR.
+      # DEPENDENTS_TRIGGER_TOKEN only needs to start workflows in those
+      # repositories (see PUBLISHING.md).
+      - name: Start Update gdanalyzer in each of them
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDENTS_TRIGGER_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::DEPENDENTS_TRIGGER_TOKEN is not set: run Update gdanalyzer in gdcompile, gdhealth and gdsuite by hand"
+            exit 0
+          fi
+          failed=0
+          for repo in gdcompile gdhealth gdsuite; do
+            if gh workflow run update-gdanalyzer.yml -R "q-rault/${repo}" -f release="gdanalyzer ${GITHUB_REF_NAME}"; then
+              echo "Started Update gdanalyzer in ${repo}" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::Could not start Update gdanalyzer in ${repo}"
+              failed=1
+            fi
+          done
+          exit "$failed"

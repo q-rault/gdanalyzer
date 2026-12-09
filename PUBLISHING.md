@@ -57,7 +57,7 @@ The conformance test (`tests/conformance.rs`) runs Godot's GDScript test scripts
 
 ### Following gdsyntax: `DEPENDENCY_PR_TOKEN`
 
-**Update gdsyntax** (`.github/workflows/update-gdsyntax.yml`) keeps one PR open, on the `auto/update-gdsyntax` branch, that moves the `gdsyntax = "..."` requirement in `Cargo.toml` and `Cargo.lock` to gdsyntax's latest stable release. gdsyntax's Publish release starts it after each stable release (its `DEPENDENTS_TRIGGER_TOKEN` must give access to `q-rault/gdanalyzer`, see [gdsyntax's PUBLISHING.md](https://github.com/q-rault/gdsyntax/blob/main/PUBLISHING.md)); it can also be run from the Actions tab. Once CI passes on its latest commit, **Merge automatic PRs** (`.github/workflows/merge-update-gdsyntax.yml`) merges it with `DEPENDENCY_PR_TOKEN`. If CI fails on the PR, the new gdsyntax needs changes: push them to that branch, and it merges once CI passes. Merging the PR does not release gdanalyzer: run Cut release for that.
+**Update gdsyntax** (`.github/workflows/update-gdsyntax.yml`, which calls gdsuite's reusable `update-crate.yml`) keeps one PR open, on the `auto/update-gdsyntax` branch, that moves the `gdsyntax = "..."` requirement in `Cargo.toml` and `Cargo.lock` to gdsyntax's latest stable release. gdsyntax's Publish release starts it after each stable release (its `DEPENDENTS_TRIGGER_TOKEN` must give access to `q-rault/gdanalyzer`, see [gdsyntax's PUBLISHING.md](https://github.com/q-rault/gdsyntax/blob/main/PUBLISHING.md)); it can also be run from the Actions tab. Once CI passes on its latest commit, **Merge automatic PRs** (`.github/workflows/merge-auto-prs.yml`, which calls gdsuite's reusable `merge-auto-pr.yml`) merges it with `DEPENDENCY_PR_TOKEN`. If the PR changed nothing but `Cargo.toml` and `Cargo.lock`, it then starts Cut release with a patch bump, so the update reaches the next repository without a click. If CI fails on the PR, push the needed changes to its branch: it merges once CI passes, and releasing is then yours (Cut release).
 
 The weekly **differential** workflow keeps another PR, on the `auto/fidelity` branch, that updates `docs/fidelity.json` with the benches' totals (for the GDSuite docs' "How close to Godot" page). It is opened with the same token, and merged the same way once CI passes. It opens no PR when a bench finds a false error or a false warning.
 
@@ -68,3 +68,7 @@ A PR opened with a workflow's default token gets no CI, so the workflow uses a t
 3. Store it as the `DEPENDENCY_PR_TOKEN` secret here: `gh secret set DEPENDENCY_PR_TOKEN -R q-rault/gdanalyzer` (it asks for the value; paste the token).
 
 Without it, the PR is still opened but CI does not run on it (and the repository must allow GitHub Actions to create pull requests: Settings → Actions → General).
+
+### Telling gdcompile, gdhealth and gdsuite: `DEPENDENTS_TRIGGER_TOKEN`
+
+After each stable release, Publish release starts **Update gdanalyzer** in gdcompile, gdhealth and gdsuite, which open their PRs. It needs a fine-grained token with **Actions: Read and write** on those three repositories (the `DEPENDENTS_TRIGGER_TOKEN` of gdsyntax, with them added, serves), stored with `gh secret set DEPENDENTS_TRIGGER_TOKEN -R q-rault/gdanalyzer`. Without it, the release says so: run Update gdanalyzer in each of them by hand.
