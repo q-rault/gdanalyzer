@@ -14,7 +14,7 @@
 //! silent where it isn't sure instead of reporting a false error.
 
 use crate::ast::*;
-use crate::engine::{Engine, engine};
+use crate::engine::{Engine, GodotVersion, engine, engine_for};
 use crate::project::Project;
 use crate::script::ParsedScript;
 use crate::types::{DataType, TypeKind, TypeSource, VariantType};
@@ -185,6 +185,8 @@ enum HitKind {
 pub struct Analyzer<'a> {
     pub p: &'a mut ParsedScript,
     e: &'static Engine,
+    /// The Godot version the script is checked for.
+    version: GodotVersion,
     project: Option<&'a Project>,
     current_class: Option<NodeId>,
     current_function: Option<NodeId>,
@@ -494,6 +496,7 @@ impl<'a> Analyzer<'a> {
         Analyzer {
             p,
             e: engine(),
+            version: GodotVersion::LATEST,
             project: None,
             current_class: None,
             current_function: None,
@@ -525,9 +528,13 @@ impl<'a> Analyzer<'a> {
     /// An analyzer for a script of a project: script classes are types,
     /// and the scripts it extends or preloads are analyzed through
     /// `project` (see [`Project::analyzed`]).
+    /// An analyzer for a script of `project`, with the engine API of the
+    /// project's Godot version.
     pub fn with_project(p: &'a mut ParsedScript, project: &'a Project) -> Self {
         let mut a = Analyzer::new(p);
         a.project = Some(project);
+        a.version = project.godot_version();
+        a.e = engine_for(a.version);
         a
     }
 
@@ -561,6 +568,10 @@ impl<'a> Analyzer<'a> {
     }
 
     fn warn(&mut self, origin: NodeId, code: &'static str, symbols: Vec<String>) {
+        // New in Godot 4.7.
+        if code == "CONFUSABLE_TEMPORARY_MODIFICATION" && self.version < GodotVersion::V4_7 {
+            return;
+        }
         self.p.push_warning(origin, code, symbols);
     }
 

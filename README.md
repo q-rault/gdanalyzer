@@ -16,7 +16,8 @@ assert_eq!(
 );
 ```
 
-Status: **early**. It follows Godot **4.7.2-stable**. Parsing is complete;
+Status: **early**. It follows Godot **4.7.2-stable**, and checks a project
+made with Godot 4.6 against 4.6.2's engine API. Parsing is complete;
 the analyzer covers a first slice of Godot's (see
 [the roadmap](docs/roadmap.md)). What it does not cover yet gets an
 *unknown* type and is not checked, so gdanalyzer reports less than Godot but
@@ -33,8 +34,14 @@ never an error Godot would not report.
   function by function, in the same order and with the same messages, so a
   new Godot version is a diff to carry over.
 - **The engine API** (`engine`) comes from Godot itself:
-  `data/engine-4.7.2.json` is extracted from
-  `godot --dump-extension-api` by `scripts/slim_api.py`.
+  `data/engine-4.7.2.json` and `data/engine-4.6.2.json` are extracted from
+  `godot --dump-extension-api` by `scripts/slim_api.py` (the `engine-data`
+  workflow does it for any release). A project's version is the one in
+  `config/features` of its `project.godot`: a 4.6 project doesn't see what
+  4.7 added, such as new classes, new arguments and the
+  `CONFUSABLE_TEMPORARY_MODIFICATION` warning. Godot 4.5 projects get 4.6's
+  API: 4.5 is deprecated. The analyzer and its messages are the same in 4.6
+  and 4.7, and so is the syntax.
 
 [docs/design.md](docs/design.md) explains why it is built this way, and how
 the lowering matches Godot.
