@@ -1,0 +1,36 @@
+name: engine-data
+
+# Makes data/engine-<version>.json for a Godot release, as
+# scripts/slim_api.py does from a local Godot: run it for a new version, or to
+# compare two (`gh run download` the artifact).
+on:
+  workflow_dispatch:
+    inputs:
+      godot:
+        description: Godot version (4.7.2)
+        required: true
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Godot
+        env:
+          GODOT: ${{ inputs.godot }}
+        run: |
+          name="Godot_v${GODOT}-stable_linux.x86_64"
+          curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/${GODOT}-stable/${name}.zip"
+          unzip -q godot.zip -d "$RUNNER_TEMP/godot"
+          echo "GODOT_EXE=$RUNNER_TEMP/godot/$name" >> "$GITHUB_ENV"
+      - name: Extract
+        env:
+          GODOT: ${{ inputs.godot }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$GODOT_EXE" --headless --dump-extension-api
+          python3 "$GITHUB_WORKSPACE/scripts/slim_api.py" extension_api.json "$GITHUB_WORKSPACE/data/engine-${GODOT}.json"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: engine-${{ inputs.godot }}
+          path: data/engine-${{ inputs.godot }}.json
