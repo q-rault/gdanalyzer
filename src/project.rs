@@ -160,6 +160,11 @@ impl Project {
 
     /// Whether `name` is a global autoload: one enabled as a global (`*`
     /// in `project.godot`). Another autoload is no name in scripts.
+    /// The `res://` path of the autoload `name`'s script or scene.
+    pub fn autoload_path(&self, name: &str) -> Option<&str> {
+        self.autoloads.get(name).map(String::as_str)
+    }
+
     pub fn is_autoload(&self, name: &str) -> bool {
         self.singletons.contains(name) && self.autoloads.contains_key(name)
     }

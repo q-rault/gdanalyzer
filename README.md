@@ -71,6 +71,11 @@ script knows other scripts' `class_name`s by name only
 (`analyzer::set_global_classes`); `project::Project` analyzes a whole
 project, with its script classes, autoloads and resources.
 
+`uses::script_uses` lists the scripts a script uses by `class_name`, by
+autoload, or only through a type (`spawner.make().hp`), as the analysis
+resolved them: the exact counterpart of `gdsyntax::project`, which reads
+names from the text.
+
 `script.warnings` holds every warning, as Godot's tests print them. To
 report them as Godot does in a project, apply its settings
 (`debug/gdscript/warnings/*` in `project.godot`): ignored warnings go,
