@@ -53,6 +53,7 @@ pub mod lower;
 pub mod project;
 pub mod script;
 pub mod types;
+pub mod uses;
 pub mod variant;
 pub mod warning;
 
