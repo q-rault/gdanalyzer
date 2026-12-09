@@ -976,20 +976,41 @@ fn the_engine_api_is_the_projects_godot_version() {
     let source = "extends Node\n\n\nfunc f() -> void:\n\tCPUParticles2D.new().request_particles_process(1.0, 2.0)\n\tprint(AreaLight3D)\n";
     let mut p = project(&[("res://a.gd", source)]);
     assert_eq!(p.godot_version(), GodotVersion::V4_7);
-    assert!(check(&p, "res://a.gd").starts_with("GDTEST_OK"), "{}", check(&p, "res://a.gd"));
+    assert!(
+        check(&p, "res://a.gd").starts_with("GDTEST_OK"),
+        "{}",
+        check(&p, "res://a.gd")
+    );
     p.set_godot_version(GodotVersion::V4_6);
     let report = check(&p, "res://a.gd");
     assert!(report.contains(">> ERROR at line 5: Too many arguments for \"request_particles_process()\" call. Expected at most 1 but received 2."), "{report}");
-    assert!(report.contains(">> ERROR at line 6: Identifier \"AreaLight3D\" not declared in the current scope."), "{report}");
+    assert!(
+        report.contains(
+            ">> ERROR at line 6: Identifier \"AreaLight3D\" not declared in the current scope."
+        ),
+        "{report}"
+    );
 }
 
 #[test]
 fn the_godot_version_comes_from_config_features() {
     use gdanalyzer::engine::GodotVersion;
     let of = GodotVersion::of_project_godot;
-    assert_eq!(of("[application]\nconfig/features=PackedStringArray(\"4.6\", \"Forward Plus\")\n"), GodotVersion::V4_6);
-    assert_eq!(of("config/features=PackedStringArray(\"4.5\", \"Mobile\")\n"), GodotVersion::V4_6);
-    assert_eq!(of("config/features=PackedStringArray(\"4.7\")\n"), GodotVersion::V4_7);
-    assert_eq!(of("config/features=PackedStringArray(\"5.0\")\n"), GodotVersion::V4_7);
+    assert_eq!(
+        of("[application]\nconfig/features=PackedStringArray(\"4.6\", \"Forward Plus\")\n"),
+        GodotVersion::V4_6
+    );
+    assert_eq!(
+        of("config/features=PackedStringArray(\"4.5\", \"Mobile\")\n"),
+        GodotVersion::V4_6
+    );
+    assert_eq!(
+        of("config/features=PackedStringArray(\"4.7\")\n"),
+        GodotVersion::V4_7
+    );
+    assert_eq!(
+        of("config/features=PackedStringArray(\"5.0\")\n"),
+        GodotVersion::V4_7
+    );
     assert_eq!(of("[application]\n"), GodotVersion::V4_7);
 }
