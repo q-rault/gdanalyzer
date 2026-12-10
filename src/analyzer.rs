@@ -3787,6 +3787,11 @@ impl<'a> Analyzer<'a> {
                 {
                     if init_type.is_variant() || !init_type.is_hard_type() {
                         // Unsafe but allowed.
+                        if !init_type.is_variant()
+                            && !self.is_type_compatible(&specified, &init_type, true)
+                        {
+                            self.downgrade_node_type_source(init);
+                        }
                     } else if !self.is_type_compatible_at(&specified, &init_type, true, init) {
                         if !is_constant && self.is_type_compatible(&init_type, &specified, false) {
                             // Downcast: allowed.
@@ -6254,6 +6259,39 @@ impl<'a> Analyzer<'a> {
             }
         }
         self.set_dt(expr, op_type.clone());
+        // Godot's `downgrades_assignee` and `downgrades_assigned`: a weak
+        // variable given a value of another type becomes a Variant.
+        let mut downgrades_assignee = false;
+        let mut downgrades_assigned = false;
+        if assign_op(operation).is_some()
+            && !value_type.is_variant()
+            && !assignee_is_variant
+            && compatible
+            && op_type.type_source == TypeSource::Undetected
+            && !assigned_is_variant
+        {
+            downgrades_assignee = !assignee_is_hard;
+            downgrades_assigned = !assigned_is_hard;
+        }
+        if !assignee_is_variant {
+            if assignee_is_hard && !assigned_is_hard {
+                downgrades_assigned = downgrades_assigned
+                    || (!assigned_is_variant
+                        && !self.is_type_compatible(&assignee_type, &op_type, true));
+            } else if compatible
+                && !assignee_is_hard
+                && (op_type.is_variant()
+                    || !self.is_type_compatible(&assignee_type, &op_type, false))
+            {
+                downgrades_assignee = true;
+            }
+        }
+        if downgrades_assignee {
+            self.downgrade_node_type_source(a);
+        }
+        if downgrades_assigned {
+            self.downgrade_node_type_source(v);
+        }
         if !assignee_is_variant && assignee_is_hard && !assigned_is_hard && !assigned_is_variant {
             // Only for its warning.
             self.is_type_compatible_at(&assignee_type, &op_type, true, v);
@@ -6331,18 +6369,55 @@ impl<'a> Analyzer<'a> {
             }
             return;
         }
-        if !self.is_type_compatible(&tt, &ot, false)
-            && !self.is_type_compatible(&ot, &tt, false)
-            && ot.is_hard_type()
-        {
-            self.push_error(
-                format!(
-                    "Expression is of type \"{}\" so it can't be of type \"{}\".",
-                    ot, tt
-                ),
-                o,
-            );
+        if !self.is_type_compatible(&tt, &ot, false) && !self.is_type_compatible(&ot, &tt, false) {
+            if ot.is_hard_type() {
+                self.push_error(
+                    format!(
+                        "Expression is of type \"{}\" so it can't be of type \"{}\".",
+                        ot, tt
+                    ),
+                    o,
+                );
+            } else {
+                self.downgrade_node_type_source(o);
+            }
         }
+    }
+
+    /// Godot's `downgrade_node_type_source`: the variable, parameter or
+    /// loop variable an expression names (`x`, `obj.x`) is a Variant from
+    /// now on, as its weak type turned out wrong.
+    fn downgrade_node_type_source(&mut self, expr: NodeId) {
+        let identifier = match self.node(expr).kind {
+            Kind::Identifier { .. } => expr,
+            Kind::Subscript {
+                is_attribute: true,
+                index: Some(attribute),
+                ..
+            } => attribute,
+            _ => return,
+        };
+        let Kind::Identifier {
+            source:
+                IdentifierSource::MemberVariable
+                | IdentifierSource::FunctionParameter
+                | IdentifierSource::LocalVariable
+                | IdentifierSource::LocalIterator,
+            source_node: Some(source),
+            ..
+        } = self.node(identifier).kind
+        else {
+            return;
+        };
+        // A Variant with no type source, as Godot's default `DataType`.
+        self.set_dt(
+            source,
+            DataType {
+                kind: TypeKind::Variant,
+                type_source: TypeSource::Undetected,
+                ..Default::default()
+            },
+        );
     }
 
     /// A type named in the extension API, for an argument or a return
@@ -7911,26 +7986,24 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Whether the weak type of a call's base (`base.f()`) is the one Godot
-    /// has. Godot turns a weak variable into a Variant after some
-    /// assignments (`downgrade_node_type_source`), which isn't ported: only a
-    /// call's result, or a local variable set once, by a call, is exact.
+    /// has: a call's result, or a local variable, parameter or loop
+    /// variable, which Godot turns into a Variant when a value of another
+    /// type is assigned to it (`downgrade_node_type_source`).
     fn weak_base_is_exact(&self, callee: NodeId) -> bool {
         let Kind::Subscript { base: Some(b), .. } = self.node(callee).kind else {
             return false;
         };
-        match &self.node(b).kind {
-            Kind::Call { .. } => true,
-            Kind::Identifier {
-                source: IdentifierSource::LocalVariable,
-                source_node: Some(src),
-                ..
-            } => matches!(
-                &self.node(*src).kind,
-                Kind::Variable { assignments: 1, a, .. }
-                    if a.initializer.is_some_and(|i| matches!(self.node(i).kind, Kind::Call { .. }))
-            ),
-            _ => false,
-        }
+        matches!(
+            &self.node(b).kind,
+            Kind::Call { .. }
+                | Kind::Identifier {
+                    source: IdentifierSource::LocalVariable
+                        | IdentifierSource::FunctionParameter
+                        | IdentifierSource::LocalIterator,
+                    source_node: Some(_),
+                    ..
+                }
+        )
     }
 
     /// `reduce_attribute` on a class or a native class: the member's lookup.

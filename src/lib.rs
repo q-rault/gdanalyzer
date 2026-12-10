@@ -47,6 +47,7 @@ pub mod analyzer;
 pub mod ast;
 pub mod conformance;
 mod confusable;
+pub mod coverage;
 pub mod engine;
 pub mod inferred;
 pub mod lower;

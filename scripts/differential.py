@@ -196,6 +196,8 @@ def main() -> int:
     parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
     parser.add_argument("--json", type=Path, help="write the totals as JSON")
+    parser.add_argument("--coverage-json", type=Path,
+                        help="also write the projects' type coverage (examples/coverage.rs) as JSON")
     args = parser.parse_args()
 
     # Nested projects included: each folder with a project.godot.
@@ -206,6 +208,17 @@ def main() -> int:
         projects += corpus_projects(args.cache, args.fetch)
     if not projects:
         parser.error("no project: name local projects, or pass --corpus")
+
+    if args.coverage_json:
+        coverage = subprocess.run(
+            ["cargo", "run", "--quiet", "--release", "--example", "coverage", "--"]
+            + [str(p) for p in projects],
+            cwd=ROOT, check=True, capture_output=True, text=True,
+        )
+        args.coverage_json.write_text(coverage.stdout)
+        types = json.loads(coverage.stdout)
+        print(f"Types: {types['expressions_typed_percent']}% of expressions, "
+              f"{types['scripts_fully_typed_percent']}% of scripts fully typed")
 
     if args.all_warnings:
         copies = args.cache / "all-warnings"
