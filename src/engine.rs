@@ -78,7 +78,7 @@ impl GodotVersion {
     /// The release whose engine API and analyzer gdanalyzer follows.
     pub fn as_str(self) -> &'static str {
         match self {
-            GodotVersion::V4_6 => "4.6.2",
+            GodotVersion::V4_6 => "4.6.3",
             GodotVersion::V4_7 => "4.7.2",
             GodotVersion::V4_8 => "4.8",
         }
@@ -119,7 +119,7 @@ impl GodotVersion {
 static ENGINE_4_6: OnceLock<Engine> = OnceLock::new();
 static ENGINE_4_7: OnceLock<Engine> = OnceLock::new();
 static ENGINE_4_8: OnceLock<Engine> = OnceLock::new();
-static DATA_4_6: &str = include_str!("../data/engine-4.6.2.json");
+static DATA_4_6: &str = include_str!("../data/engine-4.6.3.json");
 static DATA_4_7: &str = include_str!("../data/engine-4.7.2.json");
 static DATA_4_8: &str = include_str!("../data/engine-4.8.json");
 
