@@ -17,7 +17,7 @@ assert_eq!(
 ```
 
 Status: **early**. It follows Godot **4.8-stable**, and checks a project
-made with Godot 4.6 or 4.7 against that version's engine API and analyzer. Parsing is complete;
+made with Godot 4.6, 4.7 or 4.8 against that version's engine API and analyzer. Parsing is complete;
 the analyzer covers a first slice of Godot's (see
 [the roadmap](docs/roadmap.md)). What it does not cover yet gets an
 *unknown* type and is not checked, so gdanalyzer reports less than Godot but
