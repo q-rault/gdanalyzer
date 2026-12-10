@@ -51,7 +51,7 @@ jobs:
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/differential.py --corpus --fetch --json "$RUNNER_TEMP/errors.json" \
+          python3 scripts/differential.py --corpus --fetch --json "$RUNNER_TEMP/errors.json" --coverage-json "$RUNNER_TEMP/coverage.json" \
             | tee "$RUNNER_TEMP/differential.txt"
       - name: Compare with Godot, every warning on
         if: always()
@@ -80,7 +80,8 @@ jobs:
         working-directory: gdanalyzer
         run: |
           python3 scripts/fidelity.py --errors "$RUNNER_TEMP/errors.json" \
-            --warnings "$RUNNER_TEMP/warnings.json" --mutations "$RUNNER_TEMP/mutations.json"
+            --warnings "$RUNNER_TEMP/warnings.json" --mutations "$RUNNER_TEMP/mutations.json" \
+            --coverage "$RUNNER_TEMP/coverage.json"
       - name: Open or update the PR
         uses: peter-evans/create-pull-request@v7
         with:
