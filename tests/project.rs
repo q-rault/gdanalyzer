@@ -1056,3 +1056,39 @@ func f(result: Dictionary, key: StringName) -> void:
         assert!(report.contains(line), "{line}\n{report}");
     }
 }
+
+#[test]
+fn weak_locals_follow_godot_and_turn_variant_on_a_wrong_type() {
+    // Checked against Godot 4.7.2 (the corpus's ik demo): a weak local's
+    // methods are looked up on its type, and a value of another type makes
+    // it a Variant (`downgrade_node_type_source`).
+    let source = "extends Node
+
+var vel := Vector3()
+
+
+func f(target: Vector3, delta: float) -> void:
+\tvar accel
+\taccel = 2.0
+\tvar hvel = vel
+\thvel = hvel.lerp(target, accel * delta)
+\tvar q = Vector3()
+\tq = 5
+\tq = q.lerp(target, accel * delta)
+";
+    let p = project(&[("res://a.gd", source)]);
+    let report = check(&p, "res://a.gd");
+    assert!(
+        report.contains("~~ WARNING at line 10: (UNSAFE_CALL_ARGUMENT) The argument 2 of the function \"lerp()\" requires the subtype \"float\" but the supertype \"Variant\" was provided."),
+        "{report}"
+    );
+    // `q = 5` made `q` a Variant: its call is a Variant's, unchecked.
+    assert!(
+        report.contains("~~ WARNING at line 13: (UNSAFE_METHOD_ACCESS) The method \"lerp()\" is not present on the inferred type \"Variant\""),
+        "{report}"
+    );
+    assert!(
+        !report.contains("line 13: (UNSAFE_CALL_ARGUMENT)"),
+        "{report}"
+    );
+}
