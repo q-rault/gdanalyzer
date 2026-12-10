@@ -34,7 +34,7 @@ never an error Godot would not report.
   function by function, in the same order and with the same messages, so a
   new Godot version is a diff to carry over.
 - **The engine API** (`engine`) comes from Godot itself:
-  `data/engine-4.8.json`, `data/engine-4.7.2.json` and `data/engine-4.6.2.json` are extracted from
+  `data/engine-4.8.json`, `data/engine-4.7.2.json` and `data/engine-4.6.3.json` are extracted from
   `godot --dump-extension-api` by `scripts/slim_api.py` (the `engine-data`
   workflow does it for any release). A project's version is the one in
   `config/features` of its `project.godot`: a 4.6 project doesn't see what
