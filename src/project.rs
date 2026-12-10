@@ -52,6 +52,8 @@ pub struct Project {
     warning_settings: crate::warning::Settings,
     /// The Godot version the project is made with (`config/features`).
     godot_version: crate::engine::GodotVersion,
+    /// The `res://` paths of the scripts on disk, sorted.
+    scripts_on_disk: Vec<String>,
     cache: RefCell<HashMap<String, Slot>>,
 }
 
@@ -106,8 +108,24 @@ impl Project {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 project.register_class(&res, &text);
             }
+            project.scripts_on_disk.push(res);
         }
         project
+    }
+
+    /// The folder of `project.godot`, for a project opened from disk.
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// The `res://` paths of the project's scripts: on disk (as
+    /// [`Project::open`] finds them) and in memory, sorted.
+    pub fn script_paths(&self) -> Vec<String> {
+        let mut paths = self.scripts_on_disk.clone();
+        paths.extend(self.sources.keys().cloned());
+        paths.sort();
+        paths.dedup();
+        paths
     }
 
     /// The Godot version the project is made with, from `config/features`

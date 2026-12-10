@@ -52,6 +52,7 @@ pub mod engine;
 pub mod inferred;
 pub mod lower;
 pub mod project;
+pub mod rename;
 pub mod script;
 pub mod types;
 pub mod uses;

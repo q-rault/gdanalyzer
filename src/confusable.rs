@@ -7,7 +7,7 @@ use unicode_security::{
 };
 
 /// The tokenizer's keyword list, in its order.
-const KEYWORDS: &[&str] = &[
+pub(crate) const KEYWORDS: &[&str] = &[
     "as",
     "and",
     "assert",
