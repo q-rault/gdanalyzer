@@ -16,8 +16,8 @@ assert_eq!(
 );
 ```
 
-Status: **early**. It follows Godot **4.7.2-stable**, and checks a project
-made with Godot 4.6 against 4.6.2's engine API. Parsing is complete;
+Status: **early**. It follows Godot **4.8-stable**, and checks a project
+made with Godot 4.6 or 4.7 against that version's engine API and analyzer. Parsing is complete;
 the analyzer covers a first slice of Godot's (see
 [the roadmap](docs/roadmap.md)). What it does not cover yet gets an
 *unknown* type and is not checked, so gdanalyzer reports less than Godot but
@@ -34,14 +34,16 @@ never an error Godot would not report.
   function by function, in the same order and with the same messages, so a
   new Godot version is a diff to carry over.
 - **The engine API** (`engine`) comes from Godot itself:
-  `data/engine-4.7.2.json` and `data/engine-4.6.2.json` are extracted from
+  `data/engine-4.8.json`, `data/engine-4.7.2.json` and `data/engine-4.6.2.json` are extracted from
   `godot --dump-extension-api` by `scripts/slim_api.py` (the `engine-data`
   workflow does it for any release). A project's version is the one in
   `config/features` of its `project.godot`: a 4.6 project doesn't see what
   4.7 added, such as new classes, new arguments and the
   `CONFUSABLE_TEMPORARY_MODIFICATION` warning. Godot 4.5 projects get 4.6's
-  API: 4.5 is deprecated. The analyzer and its messages are the same in 4.6
-  and 4.7, and so is the syntax.
+  API: 4.5 is deprecated. What 4.8 changed in the analyzer applies to 4.8
+  projects only: uses of locals counted while analyzing, `ONREADY_WITH_CAST`,
+  `self.free()`, constant color codes and `char()` codes, a class extending
+  itself or its own members, and some messages.
 
 [docs/design.md](docs/design.md) explains why it is built this way, and how
 the lowering matches Godot.
@@ -116,20 +118,20 @@ gdanalyzer: player.gd:4: with the type, line 7 would fail: Cannot assign a value
 ## How it is tested
 
 Godot's own GDScript tests are the reference: `conformance` runs the
-scripts of `modules/gdscript/tests/scripts` and compares the status and
+scripts of `modules/gdscript/tests/scripts` (Godot 4.8 below) and compares the status and
 every error and warning with Godot's expected output.
 
 ```text
 category                      exact      status only
-analyzer/errors           63/63           63/63
-analyzer/features        107/107         107/107
-analyzer/warnings         24/24           24/24
-parser/errors             76/76           76/76
-parser/features           85/85           85/85
-parser/warnings           27/27           27/27
-runtime/errors            20/20           20/20
-runtime/features          94/94           94/94
-TOTAL                    496/496         496/496
+analyzer/errors           66/66           66/66
+analyzer/features        105/105         105/105
+analyzer/warnings         36/36           36/36
+parser/errors             77/77           77/77
+parser/features           84/84           84/84
+parser/warnings           20/20           20/20
+runtime/errors            22/22           22/22
+runtime/features          99/99           99/99
+TOTAL                    509/509         509/509
 false errors (Godot OK, gdanalyzer error): 0
 ```
 
@@ -139,9 +141,10 @@ that reports nothing passes them: the columns that matter are the `errors`
 and `warnings` ones, and the false errors, which must stay at 0.
 
 `cargo test` runs the same suite as a floor (no false error, no panic, at
-least 414 exact). It reads the test scripts gdsyntax vendors: clone
+least 509 exact for 4.8 and 496 for 4.7). It reads the test scripts gdsyntax vendors: clone
 [gdsyntax](https://github.com/q-rault/gdsyntax) next to this repository, or
-set `GDANALYZER_GODOT_TESTS` to its `tests/godot/4.7` folder.
+set `GDANALYZER_GODOT_TESTS` to its `tests/godot/4.8` folder. The 4.7
+scripts next to it are checked too, as a 4.7 project.
 
 ```bash
 cargo test

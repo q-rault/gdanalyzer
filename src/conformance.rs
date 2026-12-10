@@ -69,6 +69,14 @@ pub fn run(root: &Path, filter: &str) -> Vec<Case> {
     // Like Godot's runner, the `completion` and `lsp` folders declare no
     // global classes.
     let mut project = crate::project::Project::open(root);
+    // The scripts of `tests/godot/4.7` are checked as a 4.7 project.
+    let folder = root.file_name().map(|n| n.to_string_lossy().to_string());
+    if let Some(version) = folder
+        .as_deref()
+        .and_then(crate::engine::GodotVersion::of_series)
+    {
+        project.set_godot_version(version);
+    }
     project.remove_classes(|path| {
         path.split('/')
             .any(|part| part == "completion" || part == "lsp")

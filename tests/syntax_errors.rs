@@ -134,7 +134,7 @@ const GARBAGE: &[&str] = &[
 fn godot_tests() -> PathBuf {
     match std::env::var_os("GDANALYZER_GODOT_TESTS") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gdsyntax/tests/godot/4.7"),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gdsyntax/tests/godot/4.8"),
     }
 }
 

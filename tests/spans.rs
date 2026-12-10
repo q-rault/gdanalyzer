@@ -265,7 +265,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 fn spans_on_godot_tests() {
     let root = match std::env::var_os("GDANALYZER_GODOT_TESTS") {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gdsyntax/tests/godot/4.7"),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../gdsyntax/tests/godot/4.8"),
     };
     let mut files = vec![];
     walk(&root, &mut files);

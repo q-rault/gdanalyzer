@@ -67,6 +67,7 @@ pub fn message(code: &str, s: &[String]) -> String {
         "NATIVE_METHOD_OVERRIDE" => format!("The method \"{}()\" overrides a method from native class \"{}\". This won't be called by the engine and may not work as expected.", a(0), a(1)),
         "GET_NODE_DEFAULT_WITHOUT_ONREADY" => format!("The default value uses \"{}\" which won't return nodes in the scene tree before \"_ready()\" is called. Use the \"@onready\" annotation to solve this.", a(0)),
         "ONREADY_WITH_EXPORT" => "\"@onready\" will set the default value after \"@export\" takes effect and will override it.".into(),
+        "ONREADY_WITH_CAST" => format!("\"as\" will silently return \"null\" if the type of \"{}\" is wrong. Prefer assigning the node directly to an explicitly typed variable to get an error in such cases.", a(0)),
         _ => format!("<{code}>"),
     }
 }
@@ -118,6 +119,8 @@ pub const CODES: &[&str] = &[
     "NATIVE_METHOD_OVERRIDE",
     "GET_NODE_DEFAULT_WITHOUT_ONREADY",
     "ONREADY_WITH_EXPORT",
+    // Godot 4.8.
+    "ONREADY_WITH_CAST",
 ];
 
 pub fn is_code(code: &str) -> bool {

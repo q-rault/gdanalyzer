@@ -20,6 +20,10 @@ pub struct Warning {
     pub start_column: i32,
 }
 
+/// The code lowering gives a string alone on a line, until
+/// [`ParsedScript::follow_godot`] knows the Godot version.
+pub(crate) const STANDALONE_STRING: &str = "STANDALONE_STRING";
+
 // Annotation target kinds.
 pub const AT_SCRIPT: u32 = 1;
 pub const AT_CLASS: u32 = 2;
@@ -199,9 +203,56 @@ impl ParsedScript {
         });
     }
 
+    /// A warning at a line and column, for what has no node (a string
+    /// alone at class level).
+    pub(crate) fn push_warning_at(
+        &mut self,
+        code: &'static str,
+        start_line: i32,
+        start_column: i32,
+    ) {
+        self.pending_warnings.push(Warning {
+            code,
+            symbols: vec![],
+            start_line,
+            start_column,
+        });
+    }
+
+    /// What differs between the Godot versions gdanalyzer follows once a
+    /// script is parsed (gdsyntax follows the latest): call it before
+    /// [`Self::apply_pending_warnings`].
+    ///
+    /// - Godot 4.8 warns about a string alone on a line (`STANDALONE_EXPRESSION`);
+    ///   older versions take it as a comment.
+    /// - Before 4.8, a condition with no `:` did not name the token found.
+    pub fn follow_godot(&mut self, version: crate::engine::GodotVersion) {
+        let latest = version >= crate::engine::GodotVersion::V4_8;
+        self.pending_warnings.retain_mut(|w| {
+            if w.code != STANDALONE_STRING {
+                return true;
+            }
+            w.code = "STANDALONE_EXPRESSION";
+            latest
+        });
+        if !latest {
+            for e in &mut self.errors {
+                if e.message.starts_with("Expected \":\" after \"")
+                    && let Some((head, _)) = e.message.split_once(" condition, found \"")
+                {
+                    e.message = format!("{head} condition.");
+                }
+            }
+        }
+    }
+
     /// `apply_pending_warnings()`: drops ignored warnings, sorts the others by line.
     pub fn apply_pending_warnings(&mut self) {
-        for w in std::mem::take(&mut self.pending_warnings) {
+        for mut w in std::mem::take(&mut self.pending_warnings) {
+            if w.code == STANDALONE_STRING {
+                // No `follow_godot`: the latest Godot's warning.
+                w.code = "STANDALONE_EXPRESSION";
+            }
             let key = w.code.to_string();
             if self
                 .warning_ignored_lines

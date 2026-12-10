@@ -135,7 +135,7 @@ jobs:
       - name: Test
         if: steps.ci.outputs.passed != 'true'
         env:
-          GDANALYZER_GODOT_TESTS: ${{ github.workspace }}/.godot-tests/gdsyntax/tests/godot/4.7
+          GDANALYZER_GODOT_TESTS: ${{ github.workspace }}/.godot-tests/gdsyntax/tests/godot/4.8
         run: cargo test --locked
 
       - name: Build

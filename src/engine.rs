@@ -67,18 +67,31 @@ pub struct Engine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum GodotVersion {
     V4_6,
-    #[default]
     V4_7,
+    #[default]
+    V4_8,
 }
 
 impl GodotVersion {
-    pub const LATEST: GodotVersion = GodotVersion::V4_7;
+    pub const LATEST: GodotVersion = GodotVersion::V4_8;
 
     /// The release whose engine API and analyzer gdanalyzer follows.
     pub fn as_str(self) -> &'static str {
         match self {
             GodotVersion::V4_6 => "4.6.2",
             GodotVersion::V4_7 => "4.7.2",
+            GodotVersion::V4_8 => "4.8",
+        }
+    }
+
+    /// The version of a Godot series: `"4.7"`. `None` for one gdanalyzer
+    /// does not have.
+    pub fn of_series(series: &str) -> Option<GodotVersion> {
+        match series {
+            "4.6" => Some(GodotVersion::V4_6),
+            "4.7" => Some(GodotVersion::V4_7),
+            "4.8" => Some(GodotVersion::V4_8),
+            _ => None,
         }
     }
 
@@ -97,6 +110,7 @@ impl GodotVersion {
         });
         match version {
             Some((4, minor)) if minor <= 6 => GodotVersion::V4_6,
+            Some((4, 7)) => GodotVersion::V4_7,
             _ => GodotVersion::LATEST,
         }
     }
@@ -104,8 +118,10 @@ impl GodotVersion {
 
 static ENGINE_4_6: OnceLock<Engine> = OnceLock::new();
 static ENGINE_4_7: OnceLock<Engine> = OnceLock::new();
+static ENGINE_4_8: OnceLock<Engine> = OnceLock::new();
 static DATA_4_6: &str = include_str!("../data/engine-4.6.2.json");
 static DATA_4_7: &str = include_str!("../data/engine-4.7.2.json");
+static DATA_4_8: &str = include_str!("../data/engine-4.8.json");
 
 /// The latest version's engine API.
 pub fn engine() -> &'static Engine {
@@ -117,6 +133,7 @@ pub fn engine_for(version: GodotVersion) -> &'static Engine {
     match version {
         GodotVersion::V4_6 => ENGINE_4_6.get_or_init(|| load(DATA_4_6)),
         GodotVersion::V4_7 => ENGINE_4_7.get_or_init(|| load(DATA_4_7)),
+        GodotVersion::V4_8 => ENGINE_4_8.get_or_init(|| load(DATA_4_8)),
     }
 }
 
