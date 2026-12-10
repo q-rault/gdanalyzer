@@ -115,8 +115,24 @@ pub fn member_type_name(kind: MemberKind) -> &'static str {
     }
 }
 
+/// A name in a script that the analysis resolved to a member of a script
+/// class: a variable, constant, function or signal, of this script or
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRef {
+    /// The node whose text starts with the name: an identifier, an
+    /// attribute, or a call written without a base (`f()`).
+    pub at: NodeId,
+    /// The `res://` path of the script declaring the member.
+    pub script: String,
+    /// The member's declaration in that script's tree.
+    pub declaration: NodeId,
+}
+
 pub struct ParsedScript {
     pub tree: Tree,
+    /// The names resolved to members of script classes, in analysis order.
+    pub member_refs: Vec<MemberRef>,
     pub errors: Vec<ParserError>,
     pub warnings: Vec<Warning>,
     pending_warnings: Vec<Warning>,
@@ -154,6 +170,7 @@ impl ParsedScript {
     pub fn new(script_path: &str) -> Self {
         ParsedScript {
             tree: Tree::default(),
+            member_refs: Vec::new(),
             errors: Vec::new(),
             warnings: Vec::new(),
             pending_warnings: Vec::new(),

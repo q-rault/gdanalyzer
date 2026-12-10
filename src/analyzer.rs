@@ -5655,8 +5655,36 @@ impl<'a> Analyzer<'a> {
         Some(self.function_visible_name(f))
     }
 
+    /// Records that `at` names a member of a script class (`MemberRef`).
+    fn record_member_ref(
+        &mut self,
+        at: NodeId,
+        script: Option<&ParsedScript>,
+        declaration: NodeId,
+    ) {
+        let script = script.map_or_else(|| self.p.script_path.clone(), |s| s.script_path.clone());
+        let r = crate::script::MemberRef {
+            at,
+            script,
+            declaration,
+        };
+        if !self.p.member_refs.contains(&r) {
+            self.p.member_refs.push(r);
+        }
+    }
+
     /// Gives an identifier (or attribute) the type of the member it names.
     fn apply_hit(&mut self, id: NodeId, hit: &Hit) {
+        if let HitKind::Member(_) = hit.kind {
+            match (&hit.external, hit.local_node) {
+                (Some((script, node)), _) => {
+                    let script = Rc::clone(script);
+                    self.record_member_ref(id, Some(&script), *node);
+                }
+                (None, Some(node)) => self.record_member_ref(id, None, node),
+                (None, None) => {}
+            }
+        }
         let mut t = hit.datatype.clone();
         if t.is_resolving() && !t.unknown {
             // A member in a cyclic reference: no type.
@@ -6561,6 +6589,26 @@ impl<'a> Analyzer<'a> {
                         return SigLookup::Error;
                     }
                     let mut in_cycle = false;
+                    // The name of the call: its callee's, or the call's
+                    // own text when it has no base (`f()`).
+                    let at = match self.node(call).kind {
+                        Kind::Call {
+                            callee: Some(callee),
+                            ..
+                        } => match self.node(callee).kind {
+                            Kind::Subscript {
+                                index: Some(index),
+                                is_attribute: true,
+                                ..
+                            } => index,
+                            _ => callee,
+                        },
+                        _ => call,
+                    };
+                    if !is_constructor {
+                        let script = c.script.clone();
+                        self.record_member_ref(at, script.as_deref(), m.node);
+                    }
                     match &c.script {
                         None => {
                             in_cycle = self.function_cycle(m.node, function_name, call);

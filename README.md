@@ -45,6 +45,13 @@ never an error Godot would not report.
   `self.free()`, constant color codes and `char()` codes, a class extending
   itself or its own members, and some messages.
 
+- **Renaming** (`rename`) uses what the analysis resolved: a local in its
+  function, or a member variable, constant, function or signal at the
+  references that resolve to it in the whole project, and nothing when a
+  name could still mean it (an access on a value of unknown type, the name
+  in a string or a scene). Checked on lol-clone: 345 members renamed, and
+  Godot reports the same errors as before.
+
 [docs/design.md](docs/design.md) explains why it is built this way, and how
 the lowering matches Godot.
 
