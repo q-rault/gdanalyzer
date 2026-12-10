@@ -76,5 +76,43 @@
     "found": 889,
     "same_message": 819,
     "false": 0
+  },
+  "types": {
+    "expressions": 78173,
+    "expressions_typed": 77247,
+    "expressions_typed_percent": 98.8,
+    "scripts": 483,
+    "scripts_fully_typed": 349,
+    "scripts_fully_typed_percent": 72.2,
+    "unknown_by_kind": [
+      {
+        "count": 272,
+        "kind": "Identifier"
+      },
+      {
+        "count": 252,
+        "kind": "Subscript"
+      },
+      {
+        "count": 168,
+        "kind": "Assignment"
+      },
+      {
+        "count": 164,
+        "kind": "BinaryOp"
+      },
+      {
+        "count": 36,
+        "kind": "UnaryOp"
+      },
+      {
+        "count": 33,
+        "kind": "Call"
+      },
+      {
+        "count": 1,
+        "kind": "TernaryOp"
+      }
+    ]
   }
 }

@@ -161,7 +161,10 @@ with 1. Warnings are compared the same way, with each project's settings;
 `--all-warnings` turns every one of them on. On the corpus (149 projects,
 483 scripts, Godot 4.7.2): all 244 of Godot's errors found, 0 false
 errors, and 0 false warnings with every warning on (2,821 of Godot's 2,828
-found). `docs/fidelity.json` holds the latest weekly numbers.
+found). `docs/fidelity.json` holds the latest weekly numbers, with the type
+coverage: the share of expressions gdanalyzer types (98.8%), and of scripts
+it types completely (72.2%), the ones `gdcompile --hybrid` checks without
+Godot (`examples/coverage.rs`, `coverage::type_coverage`).
 
 Real code is mostly correct, so it exercises few errors. `just mutate
 ../my-game` checks copies of the projects with one mistake put in each of
