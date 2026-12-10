@@ -746,7 +746,7 @@ impl Lowerer<'_> {
                         break;
                     }
                 }
-                STRING_STATEMENT => {}
+                STRING_STATEMENT => self.standalone_string(child),
                 CLASS_NAME | EXTENDS => {
                     if !seen_class_or_extends {
                         let kw = child
@@ -898,8 +898,23 @@ impl Lowerer<'_> {
                         self.pending_annotations.push(annotation);
                     }
                 }
+                STRING_STATEMENT => self.standalone_string(member),
                 _ => {}
             }
+        }
+    }
+
+    /// A string alone on a line at class level (Godot's
+    /// `parse_standalone_string`).
+    fn standalone_string(&mut self, node: &CNode) {
+        if let Some(t) = node
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(is_code)
+        {
+            let (line, column, ..) = self.ext(&t);
+            self.p
+                .push_warning_at(crate::script::STANDALONE_STRING, line, column);
         }
     }
 
@@ -1656,9 +1671,12 @@ impl Lowerer<'_> {
                     Kind::Preload { .. } => self.p.push_warning(e, "RETURN_VALUE_DISCARDED", vec!["preload".into()]),
                     Kind::Lambda { .. } => self.p.push_error_at("Standalone lambdas cannot be accessed. Consider assigning it to a variable.", e),
                     Kind::Literal { value } => {
-                        if !matches!(value, Variant::String(_)) {
-                            self.p.push_warning(e, "STANDALONE_EXPRESSION", vec![]);
-                        }
+                        let code = if matches!(value, Variant::String(_)) {
+                            crate::script::STANDALONE_STRING
+                        } else {
+                            "STANDALONE_EXPRESSION"
+                        };
+                        self.p.push_warning(e, code, vec![]);
                     }
                     Kind::TernaryOp { .. } => self.p.push_warning(e, "STANDALONE_TERNARY", vec![]),
                     _ => self.p.push_warning(e, "STANDALONE_EXPRESSION", vec![]),

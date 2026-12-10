@@ -427,19 +427,26 @@ fn enum_values_are_indices() {
 fn getter_type_is_the_last_return() {
     // Checked against Godot 4.7.2: the last `return`, `if` or loop decides
     // the type of a getter without a return type.
+    use gdanalyzer::engine::GodotVersion;
     let ok = "extends Node\n\nvar p: int:\n\tget = g\n\nfunc g():\n\tif true:\n\t\treturn \"x\"\n\treturn 1\n";
-    let p = project(&[("res://ok.gd", ok)]);
+    let mut p = project(&[("res://ok.gd", ok)]);
+    p.set_godot_version(GodotVersion::V4_7);
     assert!(!check(&p, "res://ok.gd").contains("ERROR"));
     let ok2 = "extends Node\n\nvar p: int:\n\tget = g\n\nfunc g():\n\treturn \"x\"\n\treturn 1\n";
-    let p = project(&[("res://ok2.gd", ok2)]);
+    let mut p = project(&[("res://ok2.gd", ok2)]);
+    p.set_godot_version(GodotVersion::V4_7);
     assert!(!check(&p, "res://ok2.gd").contains("ERROR"));
     let bad = "extends Node\n\nvar p: int:\n\tget = g\n\nfunc g():\n\tif true:\n\t\tpass\n\treturn \"x\"\n";
-    let p = project(&[("res://bad.gd", bad)]);
+    let mut p = project(&[("res://bad.gd", bad)]);
+    p.set_godot_version(GodotVersion::V4_7);
     let out = check(&p, "res://bad.gd");
     assert!(
         out.contains("Function with return type \"String\" cannot be used as getter for a property of type \"int\"."),
         "{out}"
     );
+    // Godot 4.8 takes an untyped getter as Variant (`as_hard_type`).
+    p.set_godot_version(GodotVersion::V4_8);
+    assert!(!check(&p, "res://bad.gd").contains("ERROR"));
 }
 
 #[test]
@@ -975,7 +982,7 @@ fn the_engine_api_is_the_projects_godot_version() {
     // An argument 4.7 added, and a class new in 4.7.
     let source = "extends Node\n\n\nfunc f() -> void:\n\tCPUParticles2D.new().request_particles_process(1.0, 2.0)\n\tprint(AreaLight3D)\n";
     let mut p = project(&[("res://a.gd", source)]);
-    assert_eq!(p.godot_version(), GodotVersion::V4_7);
+    assert_eq!(p.godot_version(), GodotVersion::V4_8);
     assert!(
         check(&p, "res://a.gd").starts_with("GDTEST_OK"),
         "{}",
@@ -1009,10 +1016,14 @@ fn the_godot_version_comes_from_config_features() {
         GodotVersion::V4_7
     );
     assert_eq!(
-        of("config/features=PackedStringArray(\"5.0\")\n"),
-        GodotVersion::V4_7
+        of("config/features=PackedStringArray(\"4.8\")\n"),
+        GodotVersion::V4_8
     );
-    assert_eq!(of("[application]\n"), GodotVersion::V4_7);
+    assert_eq!(
+        of("config/features=PackedStringArray(\"5.0\")\n"),
+        GodotVersion::V4_8
+    );
+    assert_eq!(of("[application]\n"), GodotVersion::V4_8);
 }
 
 #[test]

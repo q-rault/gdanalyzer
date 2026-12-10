@@ -238,7 +238,7 @@ before and after a change (`just lowering-dump`).
 
 ## Following Godot
 
-gdanalyzer targets Godot 4.7.2. A new Godot release means:
+gdanalyzer targets Godot 4.8. A new Godot release means:
 
 1. gdsyntax follows it (`just godot-sync update` there) and is released.
 2. Here, the diff of `gdscript_analyzer.cpp` is carried over to

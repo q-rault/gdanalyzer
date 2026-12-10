@@ -11,7 +11,7 @@ check:
 # Godot's test suite, with the totals per category: `just conformance`, or
 # `just conformance -v <filter>` to see the differences.
 conformance *args:
-    cargo run --release --quiet --bin conformance -- ../gdsyntax/tests/godot/4.7 {{args}}
+    cargo run --release --quiet --bin conformance -- ../gdsyntax/tests/godot/4.8 {{args}}
 
 # A dump of everything the lowering builds for the scripts under some
 # folders (default: Godot's tests), to compare before and after a change:

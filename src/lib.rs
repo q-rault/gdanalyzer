@@ -65,18 +65,48 @@ pub mod warning;
 /// its project, use [`project::Project::check_like_godot_tests`].
 pub fn check_like_godot_tests(source: &str, path: &str) -> String {
     let mut parser = lower::parse(source, path);
+    parser.follow_godot(engine::GodotVersion::LATEST);
     parser.apply_pending_warnings();
     let parsed = parser.errors.is_empty();
     if parsed {
         analyzer::Analyzer::new(&mut parser).analyze();
         parser.apply_pending_warnings();
     }
-    report_like_godot_tests(&parser, parsed)
+    let enabled = enabled_by(source, engine::GodotVersion::LATEST);
+    report_enabling(&parser, parsed, &enabled)
+}
+
+/// [`report_like_godot_tests`] for a script of a project made with
+/// `version`, whose `source` may turn warnings on.
+pub(crate) fn report_like_godot_tests_of(
+    parser: &script::ParsedScript,
+    parsed: bool,
+    source: &str,
+    version: engine::GodotVersion,
+) -> String {
+    report_enabling(parser, parsed, &enabled_by(source, version))
 }
 
 /// The report of [`check_like_godot_tests`] for a script already analyzed;
 /// `parsed` tells whether it parsed without errors (and was analyzed).
 pub fn report_like_godot_tests(parser: &script::ParsedScript, parsed: bool) -> String {
+    report_enabling(parser, parsed, &[])
+}
+
+/// The warnings off by default that a test script turns on: Godot 4.8's
+/// runner reports `UNTYPED_DECLARATION` and `INFERRED_DECLARATION` in a
+/// script with a `# enable <CODE>` line.
+fn enabled_by(source: &str, version: engine::GodotVersion) -> Vec<&'static str> {
+    if version < engine::GodotVersion::V4_8 {
+        return vec![];
+    }
+    ["UNTYPED_DECLARATION", "INFERRED_DECLARATION"]
+        .into_iter()
+        .filter(|code| source.contains(&format!("# enable {code}")))
+        .collect()
+}
+
+fn report_enabling(parser: &script::ParsedScript, parsed: bool, enabled: &[&str]) -> String {
     if !parsed {
         return format!("GDTEST_PARSER_ERROR\n{}\n", parser.errors[0].message);
     }
@@ -95,7 +125,7 @@ pub fn report_like_godot_tests(parser: &script::ParsedScript, parsed: bool) -> S
     for w in parser
         .warnings
         .iter()
-        .filter(|w| !ignored.contains(&w.code))
+        .filter(|w| !ignored.contains(&w.code) || enabled.contains(&w.code))
     {
         out += &format!(
             "~~ WARNING at line {}: ({}) {}\n",

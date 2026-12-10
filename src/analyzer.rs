@@ -63,6 +63,41 @@ fn is_packed_array(t: VariantType) -> bool {
         )
 }
 
+/// `Color::html_is_valid`: `#` (optional) and 3, 4, 6 or 8 hex digits.
+fn html_is_valid(code: &str) -> bool {
+    let digits = code.strip_prefix('#').unwrap_or(code);
+    matches!(digits.chars().count(), 3 | 4 | 6 | 8) && digits.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// `Color::find_named_color` finds it: the name without spaces, `-`, `_`,
+/// `'` and `.`, in any case.
+fn is_named_color(code: &str) -> bool {
+    const NAMES: &str = "ALICEBLUE ANTIQUEWHITE AQUA AQUAMARINE AZURE BEIGE BISQUE BLACK \
+        BLANCHEDALMOND BLUE BLUEVIOLET BROWN BURLYWOOD CADETBLUE CHARTREUSE CHOCOLATE CORAL \
+        CORNFLOWERBLUE CORNSILK CRIMSON CYAN DARKBLUE DARKCYAN DARKGOLDENROD DARKGRAY DARKGREEN \
+        DARKKHAKI DARKMAGENTA DARKOLIVEGREEN DARKORANGE DARKORCHID DARKRED DARKSALMON \
+        DARKSEAGREEN DARKSLATEBLUE DARKSLATEGRAY DARKTURQUOISE DARKVIOLET DEEPPINK DEEPSKYBLUE \
+        DIMGRAY DODGERBLUE FIREBRICK FLORALWHITE FORESTGREEN FUCHSIA GAINSBORO GHOSTWHITE GOLD \
+        GOLDENROD GRAY GREEN GREENYELLOW HONEYDEW HOTPINK INDIANRED INDIGO IVORY KHAKI LAVENDER \
+        LAVENDERBLUSH LAWNGREEN LEMONCHIFFON LIGHTBLUE LIGHTCORAL LIGHTCYAN LIGHTGOLDENROD \
+        LIGHTGRAY LIGHTGREEN LIGHTPINK LIGHTSALMON LIGHTSEAGREEN LIGHTSKYBLUE LIGHTSLATEGRAY \
+        LIGHTSTEELBLUE LIGHTYELLOW LIME LIMEGREEN LINEN MAGENTA MAROON MEDIUMAQUAMARINE \
+        MEDIUMBLUE MEDIUMORCHID MEDIUMPURPLE MEDIUMSEAGREEN MEDIUMSLATEBLUE MEDIUMSPRINGGREEN \
+        MEDIUMTURQUOISE MEDIUMVIOLETRED MIDNIGHTBLUE MINTCREAM MISTYROSE MOCCASIN NAVAJOWHITE \
+        NAVYBLUE OLDLACE OLIVE OLIVEDRAB ORANGE ORANGERED ORCHID PALEGOLDENROD PALEGREEN \
+        PALETURQUOISE PALEVIOLETRED PAPAYAWHIP PEACHPUFF PERU PINK PLUM POWDERBLUE PURPLE \
+        REBECCAPURPLE RED ROSYBROWN ROYALBLUE SADDLEBROWN SALMON SANDYBROWN SEAGREEN SEASHELL \
+        SIENNA SILVER SKYBLUE SLATEBLUE SLATEGRAY SNOW SPRINGGREEN STEELBLUE TAN TEAL THISTLE \
+        TOMATO TRANSPARENT TURQUOISE VIOLET WEBGRAY WEBGREEN WEBMAROON WEBPURPLE WHEAT WHITE \
+        WHITESMOKE YELLOW YELLOWGREEN";
+    let name: String = code
+        .chars()
+        .filter(|c| !" -_'.".contains(*c))
+        .collect::<String>()
+        .to_uppercase();
+    !name.is_empty() && NAMES.split_whitespace().any(|n| n == name)
+}
+
 /// `Variant::is_type_shared`: values passed by reference.
 fn is_type_shared(t: VariantType) -> bool {
     use VariantType::*;
@@ -540,6 +575,9 @@ impl<'a> Analyzer<'a> {
 
     pub fn analyze(&mut self) {
         let Some(head) = self.p.head else { return };
+        if self.counts_usages() {
+            self.forget_parser_usages();
+        }
         self.collect_owners(head);
         self.resolve_class_inheritance_recursive(head);
         if self.inheritance_failed {
@@ -547,9 +585,99 @@ impl<'a> Analyzer<'a> {
             return;
         }
         self.resolve_class(head);
+        if self.version >= GodotVersion::V4_8 && self.p.errors.is_empty() {
+            self.lint();
+        }
+    }
+
+    /// Godot 4.8's `GDScriptLinter`, which runs once the script is analyzed
+    /// without errors: `ONREADY_WITH_CAST`.
+    fn lint(&mut self) {
+        let casts: Vec<(NodeId, String)> = self
+            .p
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                Kind::Variable {
+                    a, onready: true, ..
+                } => a.initializer,
+                _ => None,
+            })
+            .filter_map(|init| match &self.node(init).kind {
+                Kind::Cast {
+                    operand: Some(op), ..
+                } => match &self.node(*op).kind {
+                    Kind::GetNode {
+                        full_path,
+                        use_dollar,
+                    } => Some((
+                        init,
+                        format!("{}{full_path}", if *use_dollar { "$" } else { "%" }),
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for (cast, path) in casts {
+            self.warn(cast, "ONREADY_WITH_CAST", vec![path]);
+        }
     }
 
     // ---- helpers ----
+
+    /// Godot 4.8 counts the uses of locals while analyzing (in
+    /// `reduce_identifier`), not while parsing: `obj.name` is not a use of
+    /// a local `name`, and the warnings come at the end of the block.
+    fn counts_usages(&self) -> bool {
+        self.version >= GodotVersion::V4_8
+    }
+
+    /// Clears the uses the lowering counted, as Godot 4.7's parser did.
+    fn forget_parser_usages(&mut self) {
+        let locals: Vec<NodeId> = self
+            .p
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                Kind::Suite(s) => Some(s.locals.iter().map(|l| l.node).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for node in locals {
+            self.set_usages(node, 0);
+        }
+    }
+
+    fn set_usages(&mut self, node: NodeId, value: i32) {
+        match &mut self.p.tree[node].kind {
+            Kind::Variable { a, .. } => a.usages = value,
+            Kind::Constant(a) | Kind::Parameter(a) => a.usages = value,
+            Kind::Identifier { usages, .. } => *usages = value,
+            _ => {}
+        }
+    }
+
+    fn add_usage(&mut self, node: NodeId, delta: i32) {
+        match &mut self.p.tree[node].kind {
+            Kind::Variable { a, .. } => a.usages += delta,
+            Kind::Constant(a) | Kind::Parameter(a) => a.usages += delta,
+            Kind::Identifier { usages, .. } => *usages += delta,
+            _ => {}
+        }
+    }
+
+    fn usages(&self, node: NodeId) -> i32 {
+        match &self.node(node).kind {
+            Kind::Variable { a, .. } => a.usages,
+            Kind::Constant(a) | Kind::Parameter(a) => a.usages,
+            Kind::Identifier { usages, .. } => *usages,
+            _ => 1,
+        }
+    }
 
     fn node(&self, id: NodeId) -> &Node {
         &self.p.tree[id]
@@ -890,13 +1018,13 @@ impl<'a> Analyzer<'a> {
                 base = DataType::native(&name, TypeSource::AnnotatedExplicit);
             } else {
                 // Other classes of the script in scope.
-                let found = self.lookup_scope_type(
+                let found = self.lookup_scope_type_from(
                     ClassRef {
                         script: None,
                         id: class,
                     },
                     &name,
-                    id,
+                    self.version >= GodotVersion::V4_8,
                 );
                 match found {
                     Lookup::Found(hit) => match hit.kind {
@@ -942,7 +1070,15 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
-        for &id in &extends[index..] {
+        if index == 1
+            && extends_path.is_empty()
+            && self.is_class_itself(&base, class)
+            && let Some(&id) = extends.first()
+        {
+            self.push_inherits_itself(id, extends.len() == 1);
+            return DataType::unknown();
+        }
+        for (i, &id) in extends.iter().enumerate().skip(index) {
             if base.unknown {
                 return DataType::unknown();
             }
@@ -968,6 +1104,10 @@ impl<'a> Analyzer<'a> {
                         );
                         return DataType::unknown();
                     }
+                    if self.is_class_itself(&hit.datatype, class) {
+                        self.push_inherits_itself(id, i == extends.len() - 1);
+                        return DataType::unknown();
+                    }
                     base = hit.datatype;
                 }
                 Lookup::NotFound => {
@@ -978,6 +1118,26 @@ impl<'a> Analyzer<'a> {
             }
         }
         base
+    }
+
+    /// Godot 4.8: `extends` names the class itself (`class_type == p_class`).
+    fn is_class_itself(&self, t: &DataType, class: NodeId) -> bool {
+        self.version >= GodotVersion::V4_8
+            && !t.unknown
+            && t.kind == TypeKind::Class
+            && t.class_type == Some(class)
+            && t.script_path == self.p.script_path
+    }
+
+    /// The error of a class whose `extends` names itself: at its end, a
+    /// cycle; before, a member of its own.
+    fn push_inherits_itself(&mut self, id: NodeId, at_end: bool) {
+        let message = if at_end {
+            "Cyclic inheritance."
+        } else {
+            "Classes can not inherit from their own members."
+        };
+        self.push_error(message, id);
     }
 
     /// `MISSING_TOOL`: a script that isn't `@tool` extending one that is.
@@ -1039,10 +1199,21 @@ impl<'a> Analyzer<'a> {
     /// for a name that may be a class: a class of the scope with that name,
     /// or a member.
     fn lookup_scope_type(&mut self, start: ClassRef, name: &str, _source: NodeId) -> Lookup {
+        self.lookup_scope_type_from(start, name, false)
+    }
+
+    /// [`Self::lookup_scope_type`]; with `skip_start`, not in the class
+    /// itself (Godot 4.8's `extends`: a class can't inherit from its own
+    /// members or itself).
+    fn lookup_scope_type_from(&mut self, start: ClassRef, name: &str, skip_start: bool) -> Lookup {
+        let first = start.clone();
         for scope in self.scope_classes(start) {
             let Scope::Class(c) = scope else {
                 return Lookup::Unknown;
             };
+            if skip_start && c.same(&first) {
+                continue;
+            }
             let data = self.class_data_of(&c);
             let own_name = data
                 .identifier
@@ -1632,6 +1803,10 @@ impl<'a> Analyzer<'a> {
                         let mut t = self.dt(f);
                         t.is_meta_type = false;
                         Some(t)
+                    } else if self.version >= GodotVersion::V4_8 {
+                        // 4.8 takes the type of an untyped getter as a hard
+                        // type (`as_hard_type`): an inferred one is Variant.
+                        None
                     } else {
                         fd.body.and_then(|b| self.inferred_suite_type(b))
                     };
@@ -2872,18 +3047,27 @@ impl<'a> Analyzer<'a> {
                 }
             }
             "@export_enum" => {
-                let enum_type = if export_type.kind == TypeKind::Builtin
-                    && export_type.builtin_type == VariantType::String
-                {
-                    VariantType::String
-                } else {
-                    VariantType::Int
+                // Godot 4.8 also takes a StringName.
+                let string_name = self.version >= GodotVersion::V4_8;
+                let enum_type = match export_type.builtin_type {
+                    _ if export_type.kind != TypeKind::Builtin => VariantType::Int,
+                    VariantType::String => VariantType::String,
+                    VariantType::StringName if string_name => VariantType::StringName,
+                    _ => VariantType::Int,
                 };
                 if !export_type.is_variant()
                     && (export_type.kind != TypeKind::Builtin
                         || export_type.builtin_type != enum_type)
                 {
-                    let msg = annotation_error(&[VariantType::Int, VariantType::String]);
+                    let msg = if string_name {
+                        annotation_error(&[
+                            VariantType::Int,
+                            VariantType::String,
+                            VariantType::StringName,
+                        ])
+                    } else {
+                        annotation_error(&[VariantType::Int, VariantType::String])
+                    };
                     self.push_error(msg, ann);
                 }
             }
@@ -3086,13 +3270,18 @@ impl<'a> Analyzer<'a> {
                         if hit.datatype.unknown && k == MemberKind::Constant {
                             return DataType::unknown();
                         }
-                        self.push_error(
+                        let message = if self.version >= GodotVersion::V4_8 {
+                            format!(
+                                "\"{name}\" is a {}, so it can't be used as a type.",
+                                crate::script::member_type_name(k)
+                            )
+                        } else {
                             format!(
                                 "\"{name}\" is a {} but does not contain a type.",
                                 crate::script::member_type_name(k)
-                            ),
-                            type_node,
-                        );
+                            )
+                        };
+                        self.push_error(message, type_node);
                         return DataType::unknown();
                     }
                     _ => return DataType::unknown(),
@@ -3118,10 +3307,14 @@ impl<'a> Analyzer<'a> {
                         let base = result.clone();
                         match self.lookup_in_class(&base, &link_name, true) {
                             Lookup::Found(hit) => {
-                                if hit.datatype.unknown {
+                                // 4.8 also wants a constant: a variable
+                                // holding a script is not a type.
+                                let variable = self.version >= GodotVersion::V4_8
+                                    && hit.kind == HitKind::Member(MemberKind::Variable);
+                                if hit.datatype.unknown && !variable {
                                     return DataType::unknown();
                                 }
-                                if !hit.datatype.is_meta_type {
+                                if !hit.datatype.is_meta_type || variable {
                                     self.push_error(
                                         format!(
                                             "Member \"{link_name}\" under base \"{base}\" is not a valid type."
@@ -4067,7 +4260,8 @@ impl<'a> Analyzer<'a> {
             self.resolve_assignable(param, "parameter");
             let a = self.assignable(param).unwrap();
             let pname = self.name(a.identifier);
-            if a.usages == 0 && !pname.starts_with('_') && !fd.is_abstract {
+            if !self.counts_usages() && a.usages == 0 && !pname.starts_with('_') && !fd.is_abstract
+            {
                 self.warn(
                     a.identifier,
                     "UNUSED_PARAMETER",
@@ -4076,7 +4270,10 @@ impl<'a> Analyzer<'a> {
             }
             self.is_shadowing(a.identifier, "function parameter", true);
         }
+        // Before 4.8, Godot also warns here about an untyped rest parameter;
+        // 4.8 warns only in `resolve_parameter`.
         if let Some(rest) = fd.rest_parameter
+            && self.version < GodotVersion::V4_8
             && self
                 .assignable(rest)
                 .is_some_and(|a| a.datatype_specifier.is_none())
@@ -4356,6 +4553,20 @@ impl<'a> Analyzer<'a> {
         self.lambda_body_depth += is_lambda as usize;
         self.resolve_suite(body);
         self.lambda_body_depth -= is_lambda as usize;
+        if self.counts_usages() {
+            let fd = self.p.tree.function(f).clone();
+            let visible = self.function_visible_name(f);
+            for param in fd.parameters.iter().copied().chain(fd.rest_parameter) {
+                let Some(a) = self.assignable(param) else {
+                    continue;
+                };
+                let (identifier, usages) = (a.identifier, a.usages);
+                let name = self.name(identifier);
+                if usages == 0 && !name.starts_with('_') {
+                    self.warn(identifier, "UNUSED_PARAMETER", vec![visible.clone(), name]);
+                }
+            }
+        }
         let t = self.dt(f);
         if !t.unknown && !t.is_hard_type() && self.p.tree.function(f).source_lambda.is_none() {
             // The type of the body, for calls to this function from here on.
@@ -4520,6 +4731,19 @@ impl<'a> Analyzer<'a> {
         for stmt in statements {
             self.resolve_node(stmt);
         }
+        if self.counts_usages() {
+            let locals = self.p.tree.suite(suite).locals.clone();
+            for local in locals {
+                let code = match local.kind {
+                    LocalKind::Variable => "UNUSED_VARIABLE",
+                    LocalKind::Constant => "UNUSED_LOCAL_CONSTANT",
+                    _ => continue,
+                };
+                if self.usages(local.node) == 0 && !local.name.starts_with('_') {
+                    self.warn(local.node, code, vec![local.name.clone()]);
+                }
+            }
+        }
     }
 
     fn resolve_node(&mut self, stmt: NodeId) {
@@ -4529,7 +4753,7 @@ impl<'a> Analyzer<'a> {
                 self.resolve_assignable(stmt, "variable");
                 let name = self.name(a.identifier);
                 let usages = self.assignable(stmt).unwrap().usages;
-                if usages == 0 && !name.starts_with('_') {
+                if !self.counts_usages() && usages == 0 && !name.starts_with('_') {
                     self.warn(stmt, "UNUSED_VARIABLE", vec![name]);
                 }
                 self.is_shadowing(a.identifier, "variable", true);
@@ -4538,7 +4762,7 @@ impl<'a> Analyzer<'a> {
                 self.resolve_assignable(stmt, "constant");
                 let name = self.name(a.identifier);
                 let usages = self.assignable(stmt).unwrap().usages;
-                if usages == 0 && !name.starts_with('_') {
+                if !self.counts_usages() && usages == 0 && !name.starts_with('_') {
                     self.warn(stmt, "UNUSED_LOCAL_CONSTANT", vec![name]);
                 }
                 self.is_shadowing(a.identifier, "constant", true);
@@ -4611,7 +4835,7 @@ impl<'a> Analyzer<'a> {
                     else {
                         continue;
                     };
-                    for p in patterns {
+                    for &p in &patterns {
                         self.resolve_match_pattern(p, &test_type);
                     }
                     if let Some(g) = guard_body {
@@ -4619,6 +4843,18 @@ impl<'a> Analyzer<'a> {
                     }
                     if let Some(bl) = block {
                         self.resolve_suite(bl);
+                    }
+                    // Godot 4.8 warns about unused binds once the branch is
+                    // analyzed, and only in a branch with one pattern.
+                    if self.counts_usages()
+                        && let [p] = patterns[..]
+                        && let Kind::Pattern { binds, .. } = self.node(p).kind.clone()
+                    {
+                        for (name, id) in binds {
+                            if self.usages(id) == 0 && !name.starts_with('_') {
+                                self.warn(id, "UNUSED_VARIABLE", vec![name]);
+                            }
+                        }
                     }
                 }
             }
@@ -4847,7 +5083,7 @@ impl<'a> Analyzer<'a> {
                         Kind::Identifier { name, usages, .. } => (name.clone(), *usages),
                         _ => (String::new(), 1),
                     };
-                    if usages == 0 && !name.starts_with('_') {
+                    if !self.counts_usages() && usages == 0 && !name.starts_with('_') {
                         self.warn(id, "UNUSED_VARIABLE", vec![name]);
                     }
                 }
@@ -5120,6 +5356,9 @@ impl<'a> Analyzer<'a> {
                 let Some(src) = source_node else {
                     return self.set_dt(id, DataType::unknown());
                 };
+                if self.counts_usages() {
+                    self.add_usage(src, 1);
+                }
                 let t = self.dt(src);
                 self.set_dt(id, t.clone());
                 if source == IdentifierSource::LocalConstant {
@@ -5160,6 +5399,11 @@ impl<'a> Analyzer<'a> {
                 return;
             }
             IdentifierSource::LocalIterator => {
+                if self.counts_usages()
+                    && let Some(v) = source_node
+                {
+                    self.add_usage(v, 1);
+                }
                 // The iterator's type, set by `resolve_for`.
                 let t = match source_node {
                     Some(v) => self.dt(v),
@@ -5174,6 +5418,11 @@ impl<'a> Analyzer<'a> {
                 return;
             }
             IdentifierSource::LocalBind => {
+                if self.counts_usages()
+                    && let Some(b) = source_node
+                {
+                    self.add_usage(b, 1);
+                }
                 self.set_dt(id, DataType::unknown());
                 return;
             }
@@ -5882,6 +6131,16 @@ impl<'a> Analyzer<'a> {
             {
                 *assignments += 1;
             }
+            // Godot 4.8: assigning to a local or a parameter is not a use.
+            if self.counts_usages()
+                && let Kind::Identifier {
+                    source: IdentifierSource::LocalVariable | IdentifierSource::FunctionParameter,
+                    source_node: Some(src),
+                    ..
+                } = self.node(a).kind
+            {
+                self.add_usage(src, -1);
+            }
             self.reduce_expression(a, false);
         }
         let (Some(a), Some(v)) = (assignee, value) else {
@@ -6570,6 +6829,16 @@ impl<'a> Analyzer<'a> {
                 }
                 format!("Value of type '{}' can't provide a length.", ty.name())
             }
+            // Godot 4.8 (GH-120049).
+            "char" if self.version >= GodotVersion::V4_8 => {
+                let Variant::Int(code) = self.node(*arg).reduced_value else {
+                    return true;
+                };
+                if code > 0 && (code & 0xFFFF_F800) != 0xD800 && code <= 0x10FFFF {
+                    return true;
+                }
+                format!("{code} is not a valid character code.")
+            }
             _ => return false,
         };
         self.push_error(
@@ -6813,6 +7082,44 @@ impl<'a> Analyzer<'a> {
         is_root: bool,
         is_await: bool,
     ) {
+        let frees_self = function_name == "free"
+            && self.version >= GodotVersion::V4_8
+            && callee.is_some_and(|c| {
+                matches!(
+                    self.node(c).kind,
+                    Kind::Subscript { base: Some(b), is_attribute: true, .. }
+                        if matches!(self.node(b).kind, Kind::SelfNode { .. })
+                )
+            });
+        self.reduce_call_inner(
+            expr,
+            callee,
+            arguments,
+            function_name,
+            is_super,
+            is_root,
+            is_await,
+        );
+        // Godot 4.8.
+        if frees_self {
+            self.push_error(
+                "Calling \"self.free()\" can lead to bugs and crashes. Consider using \"queue_free()\" instead.",
+                expr,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_call_inner(
+        &mut self,
+        expr: NodeId,
+        callee: Option<NodeId>,
+        arguments: Vec<NodeId>,
+        function_name: String,
+        is_super: bool,
+        is_root: bool,
+        is_await: bool,
+    ) {
         let mut all_constant = true;
         for a in &arguments {
             self.reduce_expression(*a, false);
@@ -6850,6 +7157,20 @@ impl<'a> Analyzer<'a> {
                         .map(str::to_string)
                 {
                     self.count_member_usage(&s);
+                }
+                // Godot 4.8 checks a constant color code (GH-89357).
+                if self.version >= GodotVersion::V4_8
+                    && t == VariantType::Color
+                    && all_constant
+                    && let Some(&first) = arguments.first()
+                    && let Variant::String(code) = &self.node(first).reduced_value
+                    && !html_is_valid(code)
+                    && !is_named_color(code)
+                {
+                    let message = format!("Invalid color code \"{code}\".");
+                    self.push_error(message, first);
+                    let ty = DataType::builtin(VariantType::Color, TypeSource::AnnotatedExplicit);
+                    return self.set_dt(expr, ty);
                 }
                 let ty = self.reduce_builtin_constructor(
                     expr,

@@ -265,6 +265,7 @@ impl Project {
     /// parses is analyzed). Scripts it depends on are taken from the cache.
     pub fn analyze_source(&self, source: &str, path: &str) -> (ParsedScript, bool) {
         let mut script = crate::lower::parse(source, path);
+        script.follow_godot(self.godot_version);
         script.apply_pending_warnings();
         let parsed = script.errors.is_empty();
         if parsed {
@@ -292,7 +293,12 @@ impl Project {
     pub fn check_like_godot_tests(&self, path: &str) -> Option<String> {
         let source = self.source(path)?;
         let (script, parsed) = self.analyze_source(&source, path);
-        Some(crate::report_like_godot_tests(&script, parsed))
+        Some(crate::report_like_godot_tests_of(
+            &script,
+            parsed,
+            &source,
+            self.godot_version,
+        ))
     }
 }
 

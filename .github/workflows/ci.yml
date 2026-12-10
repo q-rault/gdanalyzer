@@ -16,7 +16,7 @@ concurrency:
 env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   # Where the conformance test finds Godot's test scripts (fetched below).
-  GDANALYZER_GODOT_TESTS: ${{ github.workspace }}/.godot-tests/gdsyntax/tests/godot/4.7
+  GDANALYZER_GODOT_TESTS: ${{ github.workspace }}/.godot-tests/gdsyntax/tests/godot/4.8
 
 jobs:
   # fmt and clippy run once, here, for all three release OSes: clippy only

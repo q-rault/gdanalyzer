@@ -12,6 +12,6 @@ any additional terms or conditions.
 ## Godot
 
 The analyzer is translated from Godot's `modules/gdscript`, and
-`data/engine-4.7.2.json` is extracted from Godot's extension API. Both are
+`data/engine-*.json` are extracted from Godot's extension API. Both are
 the work of the Godot Engine contributors, under the MIT license in
 [data/LICENSE-GODOT.txt](data/LICENSE-GODOT.txt).
