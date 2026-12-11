@@ -1,34 +1,38 @@
 {
-  "gdanalyzer": "0.8.2",
-  "godot": "4.7.2",
-  "date": "2026-12-09",
+  "gdanalyzer": "0.10.0",
+  "godot": "4.8",
+  "date": "2026-12-11",
   "corpus": {
     "projects": 149,
     "scripts": 483
   },
   "errors": {
-    "godot": 244,
-    "found": 244,
+    "godot": 234,
+    "found": 234,
     "false": 0,
     "other_message": 0
   },
   "missed_errors": [],
   "warnings": {
-    "godot": 2828,
-    "found": 2821,
+    "godot": 2885,
+    "found": 2826,
     "false": 0
   },
   "missed_warnings": [
+    {
+      "code": "onready-with-cast",
+      "count": 53
+    },
     {
       "code": "inferred-declaration",
       "count": 3
     },
     {
-      "code": "unsafe-call-argument",
-      "count": 2
+      "code": "untyped-declaration",
+      "count": 1
     },
     {
-      "code": "untyped-declaration",
+      "code": "unsafe-call-argument",
       "count": 1
     },
     {
@@ -50,21 +54,21 @@
         "harmless": 5
       },
       "wrong-variable-type": {
-        "same message": 82,
+        "same message": 81,
         "other message": 23
       },
       "wrong-return-type": {
-        "same message": 248,
+        "same message": 249,
         "other message": 1
       },
       "argument-too-few": {
         "same message": 75,
-        "harmless": 19,
+        "harmless": 20,
         "missed": 4
       },
       "argument-too-many": {
-        "same message": 112,
-        "harmless": 64
+        "same message": 113,
+        "harmless": 65
       },
       "wrong-argument-type": {
         "same message": 73,
@@ -72,21 +76,21 @@
         "harmless": 14
       }
     },
-    "godot_errors": 897,
-    "found": 889,
-    "same_message": 819,
+    "godot_errors": 898,
+    "found": 890,
+    "same_message": 820,
     "false": 0
   },
   "types": {
     "expressions": 78173,
-    "expressions_typed": 77247,
+    "expressions_typed": 77250,
     "expressions_typed_percent": 98.8,
     "scripts": 483,
     "scripts_fully_typed": 349,
     "scripts_fully_typed_percent": 72.2,
     "unknown_by_kind": [
       {
-        "count": 272,
+        "count": 273,
         "kind": "Identifier"
       },
       {
@@ -106,8 +110,12 @@
         "kind": "UnaryOp"
       },
       {
-        "count": 33,
+        "count": 28,
         "kind": "Call"
+      },
+      {
+        "count": 1,
+        "kind": "Preload"
       },
       {
         "count": 1,
