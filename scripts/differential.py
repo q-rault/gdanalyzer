@@ -38,7 +38,9 @@ supports.
 typing warnings too), to compare them all on real code.
 
 The corpus is cloned into --cache (default ../gdanalyzer-corpus) only with
---fetch.
+--fetch. Each repository is checked out as it was for the series of the
+Godot compared with: a commit pinned in scripts/corpus.json, or the newest
+of its branch (fetched with --fetch) for the newest series.
 """
 
 import argparse
@@ -235,7 +237,16 @@ def projects_of(folder: Path):
     return found
 
 
-def corpus_projects(cache: Path, fetch: bool):
+def corpus_revision(repo: dict, series: str) -> str:
+    """What to check out of `repo` for Godot `series`: its pinned commit, or
+    the newest of its branch for a series not pinned."""
+    return repo["commits"].get(series) or f"origin/{repo['branch']}"
+
+
+def corpus_projects(cache: Path, fetch: bool, series: str):
+    """The projects of scripts/corpus.json, each repository checked out as it
+    was for Godot `series`. With `fetch`, missing repositories are cloned and
+    followed branches updated."""
     corpus = json.loads((HERE / "corpus.json").read_text())
     projects = []
     for repo in corpus["repositories"]:
@@ -246,7 +257,17 @@ def corpus_projects(cache: Path, fetch: bool):
                 continue
             cache.mkdir(parents=True, exist_ok=True)
             subprocess.run(["git", "clone", "--quiet", repo["url"], str(dest)], check=True)
-        subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", repo["commit"]], check=True)
+        revision = corpus_revision(repo, series)
+        if fetch and series not in repo["commits"]:
+            subprocess.run(["git", "-C", str(dest), "fetch", "--quiet", "origin", repo["branch"]],
+                           check=True)
+        # Forced: Godot's imports rewrite some files of the clone, which
+        # is only ever the repository as it was.
+        subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", "--force", "--detach",
+                        revision], check=True)
+        commit = subprocess.run(["git", "-C", str(dest), "rev-parse", "--short", "HEAD"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+        print(f"{repo['name']} at {commit} ({revision}), for Godot {series}")
         projects += projects_of(dest)
     return projects
 
@@ -272,12 +293,14 @@ def main() -> int:
                         help="also write the projects' type coverage (examples/coverage.rs) as JSON")
     args = parser.parse_args()
 
+    version = godot_version(args.godot)
+    series = godot_series(version)
     # Nested projects included: each folder with a project.godot.
     projects = [q for p in args.projects for q in projects_of(p.resolve())]
     if not args.no_cases:
         projects += projects_of(ROOT / "tests" / "godot-cases")
     if args.corpus:
-        projects += corpus_projects(args.cache, args.fetch)
+        projects += corpus_projects(args.cache, args.fetch, series)
     if not projects:
         parser.error("no project: name local projects, or pass --corpus")
 
@@ -292,8 +315,6 @@ def main() -> int:
         print(f"Types: {types['expressions_typed_percent']}% of expressions, "
               f"{types['scripts_fully_typed_percent']}% of scripts fully typed")
 
-    version = godot_version(args.godot)
-    series = godot_series(version)
     copies = args.cache / ("all-warnings" if args.all_warnings else "as-godot") / series
     copies.mkdir(parents=True, exist_ok=True)
     projects = [copy_for(p, copies, series, args.all_warnings) for p in projects]

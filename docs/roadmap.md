@@ -112,8 +112,9 @@ error is now in code they don't exercise.
   line where Godot reports none is a false error; the errors only Godot
   reports are counted by kind, most frequent first. Godot's results are
   cached.
-- Corpus: `scripts/corpus.json` pins `godotengine/godot-demo-projects`;
-  it is cloned only with `--fetch` (about 570 MB). On lol-clone and its
+- Corpus: `scripts/corpus.json` pins `godotengine/godot-demo-projects`
+  for each Godot series (the newest follows its branch); it is cloned
+  only with `--fetch` (about 570 MB). On lol-clone and its
   nested projects: 197 of Godot's 254 errors, no false error. Left to
   port, by frequency: Godot's errors on operands typed `Nil` after an
   undeclared name, and `extends` of a missing path.

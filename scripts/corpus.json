@@ -1,10 +1,14 @@
 {
-  "comment": "Open-source Godot 4 projects for scripts/differential.py, at pinned commits. Every folder of a repository holding a project.godot is a project.",
+  "comment": "Open-source Godot 4 projects for scripts/differential.py. Every folder of a repository holding a project.godot is a project. Each Godot series is compared on the repository as it was for that series: `commits` pins the older ones, and a series not in it (the newest) follows `branch`. When a new series comes out, pin the one before it to the commit before its repository moved on (for the demos, the commit before \"Update demos for Godot 4.x\").",
   "repositories": [
     {
       "name": "godot-demo-projects",
       "url": "https://github.com/godotengine/godot-demo-projects",
-      "commit": "281a99f02178db944bcddef39aa694e3bfbe354a"
+      "branch": "master",
+      "commits": {
+        "4.6": "52f6a4fa6efe7be4e441d69437bf856a9bdbac51",
+        "4.7": "281a99f02178db944bcddef39aa694e3bfbe354a"
+      }
     }
   ]
 }
