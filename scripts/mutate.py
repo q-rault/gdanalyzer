@@ -183,15 +183,18 @@ def dependencies(copy: Path, scripts: list[Path]) -> dict[Path, set[Path]]:
 
 
 def mutant(project: Path, copies: Path, rng: random.Random, per_project: int, tag: str,
-           skip=frozenset()):
-    """A copy of `project` with up to `per_project` scripts mutated (not
-    those in `skip`), and {file: (line, kind)}."""
+           series: str, skip=frozenset()):
+    """A copy of `project`, made with Godot `series`, with up to
+    `per_project` scripts mutated (not those in `skip`), and
+    {file: (line, kind)}."""
     digest = diff.hashlib.sha256(str(project).encode()).hexdigest()[:8]
     copy = copies / f"{project.name}-{digest}-{tag}"
     if copy.exists():
         shutil.rmtree(copy)
     # .godot too: the global class cache, which addons' classes need.
     shutil.copytree(project, copy, symlinks=True)
+    # gdanalyzer follows the version of the Godot it is compared with.
+    diff.set_series(copy / "project.godot", series)
     scripts = sorted(p for p in checked_scripts(copy)
                      if not p.is_symlink()
                      and str(p.relative_to(copy)).replace("\\", "/") not in skip)
@@ -274,7 +277,8 @@ def main() -> int:
 
     gdcompile = diff.build_gdcompile(args.gdcompile_dir)
     version = diff.godot_version(args.godot)
-    copies = args.cache / "mutants"
+    series = diff.godot_series(version)
+    copies = args.cache / "mutants" / series
     copies.mkdir(parents=True, exist_ok=True)
     results = args.cache / "godot-results"
     results.mkdir(parents=True, exist_ok=True)
@@ -284,7 +288,7 @@ def main() -> int:
     false_errors, listed = [], []
     # Nested projects are projects of their own.
     for project in projects:
-        base_copy, _ = mutant(project, copies, random.Random(0), 0, "base")
+        base_copy, _ = mutant(project, copies, random.Random(0), 0, "base", series)
         base = check(gdcompile, base_copy, version, results, args.godot)
         if base is None:
             continue
@@ -295,7 +299,7 @@ def main() -> int:
         for round_ in range(args.rounds):
             rng = random.Random(f"{args.seed}:{project.name}:{round_}")
             copy, mutated = mutant(project, copies, rng, args.per_project, f"{args.seed}-{round_}",
-                                   rejected)
+                                   series, rejected)
             checked = check(gdcompile, copy, version, results, args.godot)
             if checked is None:
                 continue
