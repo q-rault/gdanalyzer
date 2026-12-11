@@ -49,7 +49,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -129,7 +131,31 @@ def project_key(project: Path, version: str) -> str:
     return digest.hexdigest()[:20]
 
 
-def run(gdcompile: Path, project: Path, fast: bool, godot: str):
+def default_jobs() -> int:
+    """Projects checked at a time: one Godot each, a CPU each."""
+    return min(4, os.cpu_count() or 1)
+
+
+def in_parallel(items: list, work, jobs: int, name) -> list:
+    """`work(item)` for each of `items`, `jobs` at a time, in order. Each one
+    done is counted on stderr, as `[3/149] name (12s)`, out of the results
+    that the summary prints on stdout."""
+    results = [None] * len(items)
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futures = {pool.submit(work, item): i for i, item in enumerate(items)}
+        for done, future in enumerate(as_completed(futures), 1):
+            i = futures[future]
+            results[i] = future.result()
+            print(f"[{done}/{len(items)}] {name(items[i])} ({time.monotonic() - start:.0f}s)",
+                  file=sys.stderr, flush=True)
+    return results
+
+
+def run(gdcompile: Path, project: Path, fast: bool, godot: str, warnings: bool = True):
+    """gdcompile on `project`: ((errors, warnings), scripts checked), or
+    (None, why it failed). Without `warnings`, Godot's warning passes are
+    skipped (the warnings found are then only those set to "error")."""
     args = [str(gdcompile), "--project-root", str(project), "--format", "json"]
     # Addons too: third-party code is more code to compare.
     args += ["."] + (["addons"] if (project / "addons").is_dir() else [])
@@ -137,6 +163,8 @@ def run(gdcompile: Path, project: Path, fast: bool, godot: str):
         args.append("--fast")
     else:
         args += ["--godot-exe", godot]
+    if not warnings:
+        args.append("--no-warnings")
     out = subprocess.run(args, capture_output=True, text=True)
     try:
         report = json.loads(out.stdout)
@@ -237,6 +265,8 @@ def main() -> int:
                         help="set every warning to \"warn\" in a copy of each project")
     parser.add_argument("--godot", default=os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--top", type=int, default=25, help="kinds of missed errors to list")
+    parser.add_argument("--jobs", type=int, default=default_jobs(),
+                        help="projects checked at a time (default: CPUs, at most 4)")
     parser.add_argument("--json", type=Path, help="write the totals as JSON")
     parser.add_argument("--coverage-json", type=Path,
                         help="also write the projects' type coverage (examples/coverage.rs) as JSON")
@@ -276,32 +306,39 @@ def main() -> int:
     false_warnings, other_warnings, missed_warnings = [], [], Counter()
     missed_list = []
     totals = Counter()
-    for project in projects:
+
+    def check(project: Path):
+        """(Godot's errors and warnings, gdanalyzer's, scripts checked), or
+        why it couldn't be compared."""
         cached = results / f"{project_key(project, version)}.json"
         if cached.exists():
             saved = json.loads(cached.read_text())
             # A project Godot could not check (a crash or a timeout) is not
             # tried again.
             if "failed" in saved:
-                print(f"{project}: Godot failed before: {saved['failed']}")
-                continue
+                return f"{project}: Godot failed before: {saved['failed']}"
             godot = {tuple(e) for e in saved["errors"]}
             godot_warnings = {tuple(w) for w in saved["warnings"]}
         else:
             found, info = run(gdcompile, project, False, args.godot)
             if found is None:
                 reason = info.splitlines()[-1] if info else "?"
-                print(f"{project}: Godot failed: {reason}")
                 cached.write_text(json.dumps({"failed": reason}))
-                continue
+                return f"{project}: Godot failed: {reason}"
             godot, godot_warnings = found
             cached.write_text(json.dumps({"errors": sorted(godot),
                                           "warnings": sorted(godot_warnings)}))
         found, info = run(gdcompile, project, True, args.godot)
         if found is None:
-            print(f"{project}: gdcompile --fast failed: {info}")
+            return f"{project}: gdcompile --fast failed: {info}"
+        return godot, godot_warnings, found[0], found[1], info
+
+    checked = in_parallel(projects, check, args.jobs, lambda p: p.name)
+    for project, result in zip(projects, checked):
+        if isinstance(result, str):
+            print(result)
             continue
-        fast, fast_warnings = found
+        godot, godot_warnings, fast, fast_warnings, info = result
         totals["projects"] += 1
         totals["scripts"] += info
         totals["godot"] += len(godot)
