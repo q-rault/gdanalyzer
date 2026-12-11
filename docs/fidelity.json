@@ -15,7 +15,7 @@
   "missed_errors": [],
   "warnings": {
     "godot": 2885,
-    "found": 2826,
+    "found": 2825,
     "false": 0
   },
   "missed_warnings": [
@@ -25,7 +25,7 @@
     },
     {
       "code": "inferred-declaration",
-      "count": 3
+      "count": 4
     },
     {
       "code": "untyped-declaration",
