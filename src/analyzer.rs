@@ -413,6 +413,37 @@ fn can_convert(from: VariantType, to: VariantType) -> bool {
     }
 }
 
+/// Godot 4.6's evaluation of an operation on a null object (a failed
+/// `preload`), where it differs from the operator table: comparing with
+/// `null` or an object, and looking for a property in it.
+enum NullObjectEval {
+    Value(Variant),
+    Message(&'static str),
+}
+
+fn null_object_evaluation(op: BinaryOp, a: &Variant, b: &Variant) -> Option<NullObjectEval> {
+    if *a != Variant::NullObject && *b != Variant::NullObject {
+        return None;
+    }
+    let nullish = |v: &Variant| matches!(v, Variant::Nil | Variant::NullObject);
+    match op {
+        BinaryOp::CompEqual if nullish(a) && nullish(b) => {
+            Some(NullObjectEval::Value(Variant::Bool(true)))
+        }
+        BinaryOp::CompNotEqual if nullish(a) && nullish(b) => {
+            Some(NullObjectEval::Value(Variant::Bool(false)))
+        }
+        // `OperatorEvaluatorObjectHasPropertyString`.
+        BinaryOp::ContentTest
+            if *b == Variant::NullObject
+                && matches!(a, Variant::String(_) | Variant::StringName(_)) =>
+        {
+            Some(NullObjectEval::Message("Invalid base object for 'in'"))
+        }
+        _ => None,
+    }
+}
+
 /// The result of constant folding: a value, an invalid operation, or an
 /// operation the port can't evaluate yet.
 enum Eval {
@@ -2706,7 +2737,10 @@ impl<'a> Analyzer<'a> {
                 && !container)
                 .then_some(None);
         };
-        if lv != Variant::NullObject && rv != Variant::NullObject {
+        // Godot 4.6 folds the others at once (`reduce_binary_op`), or never.
+        if self.version < GodotVersion::V4_7
+            || lv != Variant::NullObject && rv != Variant::NullObject
+        {
             return None;
         }
         let nullish = |v: &Variant| matches!(v, Variant::Nil | Variant::NullObject);
@@ -2786,7 +2820,23 @@ impl<'a> Analyzer<'a> {
                     _ => false,
                 };
             }
-            Kind::BinaryOp { left, right, .. } => [left, right].into_iter().flatten().collect(),
+            Kind::BinaryOp { left, right, .. } => {
+                let operands: Vec<NodeId> = [left, right].into_iter().flatten().collect();
+                // Godot 4.6 doesn't reduce an operation later: one on an
+                // array or dictionary literal, not constant until then, stays
+                // not constant.
+                if self.version < GodotVersion::V4_7
+                    && operands.iter().any(|&o| {
+                        matches!(
+                            self.node(o).kind,
+                            Kind::Array { .. } | Kind::Dictionary { .. }
+                        )
+                    })
+                {
+                    return true;
+                }
+                operands
+            }
             // Constant only when its base and its index are.
             Kind::Subscript { base, index, .. } => [base, index].into_iter().flatten().collect(),
             Kind::UnaryOp { operand, .. } => operand.into_iter().collect(),
@@ -5803,8 +5853,9 @@ impl<'a> Analyzer<'a> {
         {
             self.warn(expr, "INTEGER_DIVISION", vec![]);
         }
-        // An object is a shared value: Godot doesn't fold it here.
-        let shared = |v: &Variant| *v == Variant::NullObject;
+        // An object is a shared value: Godot 4.7 and newer don't fold it here.
+        let folds_objects = self.version < GodotVersion::V4_7;
+        let shared = |v: &Variant| !folds_objects && *v == Variant::NullObject;
         if self.node(l).is_constant
             && self.node(r).is_constant
             && !shared(&self.node(l).reduced_value)
@@ -5814,7 +5865,26 @@ impl<'a> Analyzer<'a> {
                 self.node(l).reduced_value.clone(),
                 self.node(r).reduced_value.clone(),
             );
-            match evaluate(self.e, name, &lv, Some(&rv)) {
+            let eval = if folds_objects {
+                null_object_evaluation(op, &lv, &rv)
+            } else {
+                None
+            };
+            let eval = match eval {
+                Some(NullObjectEval::Message(message)) => {
+                    // Godot's evaluation fails with a message, which it
+                    // reports and keeps as the value.
+                    self.push_error(format!("{message} in operator {name}."), expr);
+                    let v = Variant::String(message.to_string());
+                    self.p.tree[expr].is_constant = true;
+                    self.set_dt(expr, type_from_variant(&v));
+                    self.p.tree[expr].reduced_value = v;
+                    return;
+                }
+                Some(NullObjectEval::Value(v)) => Eval::Value(v),
+                None => evaluate(self.e, name, &lv, Some(&rv)),
+            };
+            match eval {
                 Eval::Value(v) => {
                     self.p.tree[expr].is_constant = true;
                     self.set_dt(expr, type_from_variant(&v));

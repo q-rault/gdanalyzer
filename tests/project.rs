@@ -1092,3 +1092,51 @@ func f(target: Vector3, delta: float) -> void:
         "{report}"
     );
 }
+
+#[test]
+fn godot_4_6_folds_operations_on_a_null_object() {
+    // Godot 4.6.3 folds them as they come (`reduce_binary_op`); 4.7 doesn't
+    // fold a shared value. Checked against both on tests/godot-cases/null-object.
+    use gdanalyzer::engine::GodotVersion;
+    let source = "extends Node\n\
+const U = preload(\"res://gone.gd\")\n\
+const Q = U == null\n\
+const R = U != U\n\
+const L = \"a\" in U\n\
+const P = U + 1\n\
+const D = U in [null]\n\
+func f() -> void:\n\
+\tvar q: bool = Q\n\
+\tprint(q, R, L, P, D)\n";
+    let root =
+        std::env::temp_dir().join(format!("gdanalyzer-null-object-4-6-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("project.godot"), "[application]\n").unwrap();
+    std::fs::write(root.join("a.gd"), source).unwrap();
+    let mut p = Project::open(&root);
+    p.set_godot_version(GodotVersion::V4_6);
+    let out = check(&p, "res://a.gd");
+    for expected in [
+        ">> ERROR at line 5: Invalid base object for 'in' in operator in.",
+        ">> ERROR at line 6: Invalid operands to operator +, Object and int.",
+        ">> ERROR at line 7: Assigned value for constant \"D\" isn't a constant expression.",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+    for line in [3, 4, 9] {
+        assert!(
+            !out.contains(&format!("line {line}:")),
+            "line {line}:\n{out}"
+        );
+    }
+
+    p.set_godot_version(GodotVersion::V4_7);
+    let out = check(&p, "res://a.gd");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        out.contains(
+            ">> ERROR at line 6: Assigned value for constant \"P\" isn't a constant expression."
+        ),
+        "{out}"
+    );
+}
