@@ -272,15 +272,15 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=diff.default_jobs(),
                         help="projects checked at a time (default: CPUs, at most 4)")
     args = parser.parse_args()
+    version = diff.godot_version(args.godot)
+    series = diff.godot_series(version)
     projects = [q for p in args.projects for q in diff.projects_of(p.resolve())]
     if args.corpus:
-        projects += diff.corpus_projects(args.cache, args.fetch)
+        projects += diff.corpus_projects(args.cache, args.fetch, series)
     if not projects:
         parser.error("no project: name local projects, or pass --corpus")
 
     gdcompile = diff.build_gdcompile(args.gdcompile_dir)
-    version = diff.godot_version(args.godot)
-    series = diff.godot_series(version)
     copies = args.cache / "mutants" / series
     copies.mkdir(parents=True, exist_ok=True)
     results = args.cache / "godot-results"
