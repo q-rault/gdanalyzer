@@ -45,6 +45,12 @@ jobs:
     env:
       GODOT_VERSION: ${{ matrix.godot }}
       LATEST: ${{ matrix.godot == needs.versions.outputs.latest }}
+      CORPUS_PATHS: |
+        gdanalyzer-corpus
+        !gdanalyzer-corpus/godot-results
+        !gdanalyzer-corpus/as-godot
+        !gdanalyzer-corpus/all-warnings
+        !gdanalyzer-corpus/mutants
     steps:
       - uses: actions/checkout@v5
         with:
@@ -61,13 +67,24 @@ jobs:
       - uses: q-rault/gdsuite/.github/actions/setup-godot@main
         with:
           version: ${{ env.GODOT_VERSION }}
-      # The corpus is pinned, and Godot's results only change with it and
-      # with Godot: both are kept between runs.
-      - uses: actions/cache@v4
+      # Kept between runs: the corpus repositories, pinned, one cache for
+      # every version; and Godot's results (a few MB), which only change with
+      # the projects and with Godot, one cache per version. Not the copies
+      # the scripts make (as-godot, all-warnings, mutants: GBs), made anew
+      # each run: with them, each version's cache took most of the 10 GB
+      # GitHub keeps, and pushed the others out.
+      - name: Restore the corpus
+        id: corpus
+        uses: actions/cache/restore@v4
         with:
-          path: gdanalyzer-corpus
-          key: corpus-${{ hashFiles('gdanalyzer/scripts/corpus.json') }}-godot-${{ env.GODOT_VERSION }}
-          restore-keys: corpus-${{ hashFiles('gdanalyzer/scripts/corpus.json') }}-
+          path: ${{ env.CORPUS_PATHS }}
+          key: corpus-repos-${{ hashFiles('gdanalyzer/scripts/corpus.json') }}
+      - name: Restore Godot's results
+        uses: actions/cache/restore@v4
+        with:
+          path: gdanalyzer-corpus/godot-results
+          key: godot-results-${{ env.GODOT_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: godot-results-${{ env.GODOT_VERSION }}-
       - name: Compare with Godot
         working-directory: gdanalyzer
         run: |
@@ -96,6 +113,21 @@ jobs:
               { echo "### $f, Godot $GODOT_VERSION"; echo '```'; head -c 30000 "$RUNNER_TEMP/$f.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
+      # Even when a bench failed: what Godot found stays found.
+      - name: Save Godot's results
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: gdanalyzer-corpus/godot-results
+          key: godot-results-${{ env.GODOT_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # One job saves it: the others find the key taken.
+      - name: Save the corpus
+        if: always() && steps.corpus.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CORPUS_PATHS }}
+          key: corpus-repos-${{ hashFiles('gdanalyzer/scripts/corpus.json') }}
       # Only when every bench passed: no false error, no false warning. The
       # docs show the latest Godot's.
       - name: Write docs/fidelity.json
