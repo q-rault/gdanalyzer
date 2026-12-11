@@ -1140,3 +1140,31 @@ func f() -> void:\n\
         "{out}"
     );
 }
+
+#[test]
+fn godot_4_6_puts_tokenizer_errors_at_the_token_before() {
+    // The Tween demo before Godot 4.7: Godot 4.6.3 reports the unindent on
+    // the line before (its parser's `previous` token), 4.7 on its own line.
+    use gdanalyzer::engine::GodotVersion;
+    let source = "extends Node\n\
+func f() -> void:\n\
+\tvar t := create_tween()\n\
+\tt.tween_callback(func():\n\
+\t\t\tprint(1)\n\
+\t\t\tprint(2)\n\
+\t\t)\n";
+    let mut p = project(&[]);
+    let line_of = |p: &gdanalyzer::project::Project| {
+        let (script, _) = p.analyze_source(source, "res://a.gd");
+        let e = &script.errors[0];
+        assert_eq!(
+            e.message,
+            "Unindent doesn't match the previous indentation level."
+        );
+        e.start_line
+    };
+    p.set_godot_version(GodotVersion::V4_7);
+    assert_eq!(line_of(&p), 7);
+    p.set_godot_version(GodotVersion::V4_6);
+    assert_eq!(line_of(&p), 6);
+}
