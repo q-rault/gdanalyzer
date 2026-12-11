@@ -222,28 +222,29 @@ def mutant(project: Path, copies: Path, rng: random.Random, per_project: int, ta
     return copy, mutated
 
 
-def check(gdcompile, copy: Path, version: str, results: Path, godot_exe: str):
+def check(gdcompile, copy: Path, version: str, results: Path, godot_exe: str, notes: list):
     """(Godot's errors, gdanalyzer's errors) on `copy`, each as
-    {file: {line: first message}}, or None when one fails."""
+    {file: {line: first message}}, or None when one fails (why, in `notes`).
+    Only errors count here: Godot's warning passes are skipped."""
     cached = results / f"{diff.project_key(copy, version)}.json"
     if cached.exists():
         saved = json.loads(cached.read_text())
         if "failed" in saved:
-            print(f"{copy}: Godot failed before: {saved['failed']}")
+            notes.append(f"{copy}: Godot failed before: {saved['failed']}")
             return None
         godot = {tuple(e) for e in saved["errors"]}
     else:
-        found, info = diff.run(gdcompile, copy, False, godot_exe)
+        found, info = diff.run(gdcompile, copy, False, godot_exe, warnings=False)
         if found is None:
             reason = info.splitlines()[-1] if info else "?"
-            print(f"{copy}: Godot failed: {reason}")
+            notes.append(f"{copy}: Godot failed: {reason}")
             cached.write_text(json.dumps({"failed": reason}))
             return None
         godot = found[0]
-        cached.write_text(json.dumps({"errors": sorted(godot), "warnings": sorted(found[1])}))
+        cached.write_text(json.dumps({"errors": sorted(godot)}))
     found, info = diff.run(gdcompile, copy, True, godot_exe)
     if found is None:
-        print(f"{copy}: gdcompile --fast failed: {info}")
+        notes.append(f"{copy}: gdcompile --fast failed: {info}")
         return None
 
     def by_file(errors):
@@ -268,6 +269,8 @@ def main() -> int:
     parser.add_argument("--godot", default=diff.os.environ.get("GODOT_EXE", "godot"))
     parser.add_argument("--list", action="store_true", help="list each missed and harmless mutation")
     parser.add_argument("--json", type=Path, help="write the totals as JSON")
+    parser.add_argument("--jobs", type=int, default=diff.default_jobs(),
+                        help="projects checked at a time (default: CPUs, at most 4)")
     args = parser.parse_args()
     projects = [q for p in args.projects for q in diff.projects_of(p.resolve())]
     if args.corpus:
@@ -286,21 +289,33 @@ def main() -> int:
     outcome = {k: Counter() for k in MUTATIONS}
     missed_messages = Counter()
     false_errors, listed = [], []
-    # Nested projects are projects of their own.
-    for project in projects:
+    def check_project(project: Path):
+        """The project unmutated, then each round: (notes, base, [(copy,
+        mutated, checked)]), base None when it can't be checked."""
+        notes = []
         base_copy, _ = mutant(project, copies, random.Random(0), 0, "base", series)
-        base = check(gdcompile, base_copy, version, results, args.godot)
+        base = check(gdcompile, base_copy, version, results, args.godot, notes)
         if base is None:
-            continue
-        base_godot, base_fast = base
+            return notes, None, []
         # A script Godot already rejects (a missing base class...) shows
         # nothing of its mutation.
-        rejected = set(base_godot)
+        rejected = set(base[0])
+        rounds = []
         for round_ in range(args.rounds):
             rng = random.Random(f"{args.seed}:{project.name}:{round_}")
             copy, mutated = mutant(project, copies, rng, args.per_project, f"{args.seed}-{round_}",
                                    series, rejected)
-            checked = check(gdcompile, copy, version, results, args.godot)
+            rounds.append((copy, mutated, check(gdcompile, copy, version, results, args.godot, notes)))
+        return notes, base, rounds
+
+    # Nested projects are projects of their own.
+    for notes, base, rounds in diff.in_parallel(projects, check_project, args.jobs, lambda p: p.name):
+        for note in notes:
+            print(note)
+        if base is None:
+            continue
+        base_godot, base_fast = base
+        for copy, mutated, checked in rounds:
             if checked is None:
                 continue
             godot, fast = checked
