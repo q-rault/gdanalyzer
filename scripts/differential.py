@@ -28,8 +28,14 @@ project's scripts and settings and by the Godot version.
 The small projects of tests/godot-cases, each one a case checked against
 Godot while porting a rule, are always included (unless --no-cases).
 
---all-warnings checks a copy of each project with every warning set to
-"warn" (the two typing warnings too), to compare them all on real code.
+Each project is checked in a copy made with the Godot it is compared with:
+its project.godot's `config/features` names that Godot's series (4.6, 4.7,
+4.8), so that gdanalyzer follows the same version as Godot, whatever the
+project was made with. The weekly workflow runs it once per version GDSuite
+supports.
+
+--all-warnings also sets every warning to "warn" in the copies (the two
+typing warnings too), to compare them all on real code.
 
 The corpus is cloned into --cache (default ../gdanalyzer-corpus) only with
 --fetch.
@@ -83,6 +89,34 @@ def godot_version(godot: str) -> str:
     return out.strip().splitlines()[-1] if out.strip() else "unknown"
 
 
+def godot_series(version: str) -> str:
+    """`4.7.2.stable.official.abc` -> `4.7`."""
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if not match:
+        sys.exit(f"can't tell Godot's version from {version!r}")
+    return f"{match[1]}.{match[2]}"
+
+
+def set_series(project_godot: Path, series: str) -> None:
+    """Makes `config/features` name `series` (keeping its other features,
+    such as "GL Compatibility"): gdanalyzer follows the version it names."""
+    lines = project_godot.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("config/features="):
+            features = re.findall(r'"([^"]*)"', line)
+            features = [series] + [f for f in features if not re.fullmatch(r"\d+\.\d+", f)]
+            lines[i] = "config/features=PackedStringArray(" + ", ".join(f'"{f}"' for f in features) + ")"
+            break
+    else:
+        feature = f'config/features=PackedStringArray("{series}")'
+        if "[application]" in lines:
+            at = lines.index("[application]") + 1
+            lines[at:at] = [feature]
+        else:
+            lines += ["", "[application]", "", feature]
+    project_godot.write_text("\n".join(lines) + "\n")
+
+
 def project_key(project: Path, version: str) -> str:
     # "warnings": results that hold the warnings too.
     digest = hashlib.sha256(f"{version} warnings".encode())
@@ -124,13 +158,22 @@ def run(gdcompile: Path, project: Path, fast: bool, godot: str):
     return (errors, warnings), report["files_checked"]
 
 
-def with_all_warnings(project: Path, copies: Path) -> Path:
-    """A copy of `project` whose project.godot sets every warning to "warn"."""
+def copy_for(project: Path, copies: Path, series: str, all_warnings: bool) -> Path:
+    """A copy of `project` made with Godot `series`, and with every warning
+    set to "warn" when `all_warnings`."""
     digest = hashlib.sha256(str(project).encode()).hexdigest()[:12]
     copy = copies / f"{project.name}-{digest}"
     if copy.exists():
         shutil.rmtree(copy)
     shutil.copytree(project, copy, symlinks=True)
+    set_series(copy / "project.godot", series)
+    if all_warnings:
+        all_warnings_on(copy)
+    return copy
+
+
+def all_warnings_on(copy: Path) -> None:
+    """Sets every warning to "warn" in `copy`'s project.godot."""
     text = (copy / "project.godot").read_text()
     lines = [line for line in text.splitlines()
              if not line.startswith("gdscript/warnings/")]
@@ -143,7 +186,6 @@ def with_all_warnings(project: Path, copies: Path) -> Path:
     else:
         lines += ["", "[debug]", ""] + warnings
     (copy / "project.godot").write_text("\n".join(lines) + "\n")
-    return copy
 
 
 WARNING_CODES = [
@@ -220,13 +262,13 @@ def main() -> int:
         print(f"Types: {types['expressions_typed_percent']}% of expressions, "
               f"{types['scripts_fully_typed_percent']}% of scripts fully typed")
 
-    if args.all_warnings:
-        copies = args.cache / "all-warnings"
-        copies.mkdir(parents=True, exist_ok=True)
-        projects = [with_all_warnings(p, copies) for p in projects]
+    version = godot_version(args.godot)
+    series = godot_series(version)
+    copies = args.cache / ("all-warnings" if args.all_warnings else "as-godot") / series
+    copies.mkdir(parents=True, exist_ok=True)
+    projects = [copy_for(p, copies, series, args.all_warnings) for p in projects]
 
     gdcompile = build_gdcompile(args.gdcompile_dir)
-    version = godot_version(args.godot)
     results = args.cache / "godot-results"
     results.mkdir(parents=True, exist_ok=True)
 

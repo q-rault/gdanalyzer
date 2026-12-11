@@ -6,6 +6,11 @@
 # errors real code rarely has. The totals go to docs/fidelity.json, in a
 # PR merged once CI passes (merge-update-gdsyntax.yml): the GDSuite docs'
 # "How close to Godot" page is generated from it.
+#
+# Once per Godot version GDSuite supports (gdsuite's godot-versions.json):
+# each project is checked as made with that version, by it and by
+# gdanalyzer. Every version fails on a false error; docs/fidelity.json is
+# the latest version's.
 name: differential
 
 on:
@@ -17,13 +22,29 @@ permissions:
   contents: write
   pull-requests: write
 
-env:
-  GODOT_VERSION: '4.7.2'
-
 jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.versions.outputs.matrix }}
+      latest: ${{ steps.versions.outputs.latest }}
+    steps:
+      - id: versions
+        uses: q-rault/gdsuite/.github/actions/godot-versions@main
+        with:
+          latest-on: '[]'
+
   differential:
+    name: Godot ${{ matrix.godot }}
+    needs: versions
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    env:
+      GODOT_VERSION: ${{ matrix.godot }}
+      LATEST: ${{ matrix.godot == needs.versions.outputs.latest }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -72,17 +93,20 @@ jobs:
         run: |
           for f in differential warnings mutate; do
             if [ -f "$RUNNER_TEMP/$f.txt" ]; then
-              { echo "### $f"; echo '```'; head -c 30000 "$RUNNER_TEMP/$f.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+              { echo "### $f, Godot $GODOT_VERSION"; echo '```'; head -c 30000 "$RUNNER_TEMP/$f.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
-      # Only when every bench passed: no false error, no false warning.
+      # Only when every bench passed: no false error, no false warning. The
+      # docs show the latest Godot's.
       - name: Write docs/fidelity.json
+        if: env.LATEST == 'true'
         working-directory: gdanalyzer
         run: |
           python3 scripts/fidelity.py --errors "$RUNNER_TEMP/errors.json" \
             --warnings "$RUNNER_TEMP/warnings.json" --mutations "$RUNNER_TEMP/mutations.json" \
             --coverage "$RUNNER_TEMP/coverage.json"
       - name: Open or update the PR
+        if: env.LATEST == 'true'
         uses: peter-evans/create-pull-request@v7
         with:
           path: gdanalyzer
