@@ -103,6 +103,29 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
             syntax_errors.insert(i, (at, error));
         }
     }
+    // Where Godot 4.6 reports its tokenizer's errors: the token before.
+    let positioned: Vec<(u32, (i32, i32))> = flat
+        .root()
+        .tokens()
+        .filter(|t| is_godot_token(t) && !matches!(t.kind(), INDENT | DEDENT))
+        .map(|t| {
+            let (line, column, _, _) = t.position();
+            (
+                u32::from(t.text_range().end()),
+                (line as i32, column as i32),
+            )
+        })
+        .collect();
+    for (at, e) in &syntax_errors {
+        if !is_tokenizer_error(&e.message) {
+            continue;
+        }
+        let i = positioned.partition_point(|(end, _)| end <= at);
+        if let Some((_, before)) = i.checked_sub(1).map(|i| positioned[i]) {
+            p.tokenizer_errors
+                .push(((e.start_line, e.start_column, e.message.clone()), before));
+        }
+    }
     // About one of Godot's nodes for every three syntax elements.
     p.tree.nodes.reserve(flat.len() / 3);
     let mut l = Lowerer {
@@ -124,6 +147,36 @@ pub fn lower(syntax: &SyntaxTree, script_path: &str) -> ParsedScript {
     p.eof_line = eof.1;
     merge_errors(&mut p, syntax_errors, cursors);
     p
+}
+
+/// Whether `message` is one of Godot's tokenizer errors (`make_error` in
+/// `gdscript_tokenizer.cpp`).
+fn is_tokenizer_error(message: &str) -> bool {
+    const PREFIXES: [&str; 18] = [
+        "Cannot use a decimal point ",
+        "Expected new line after \"\\\".",
+        "Invalid UTF-16 sequence in string",
+        "Invalid escape in string.",
+        "Invalid hexadecimal digit in unicode escape sequence.",
+        "Invisible text direction control character present in the string",
+        "Mixed use of tabs and spaces for indentation.",
+        "Unexpected carriage return character.",
+        "Unindent doesn't match the previous indentation level.",
+        "Unterminated string.",
+        "Expected exponent value after \"e\".",
+        "Multiple underscores cannot be adjacent in a numeric literal.",
+        "Unexpected underscore after ",
+        "Closing \"",
+        "Expected hexadecimal digit after \"0",
+        "Expected binary digit after \"0",
+        "Invalid character \"",
+        "Invalid white space character U+",
+    ];
+    PREFIXES.iter().any(|prefix| message.starts_with(prefix))
+        || message.starts_with("Used ")
+            && message.contains(" character for indentation instead of ")
+        || message.starts_with("Identifier \"")
+            && message.contains("\" is visually similar to the GDScript keyword \"")
 }
 
 /// Put gdsyntax's errors among the lowering's in the order Godot reports

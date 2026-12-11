@@ -129,6 +129,10 @@ pub struct MemberRef {
     pub declaration: NodeId,
 }
 
+/// An error of Godot's tokenizer: `(line, column, message)` where it is,
+/// and `(line, column)` of the token before, where Godot 4.6 reports it.
+pub(crate) type TokenizerError = ((i32, i32, String), (i32, i32));
+
 pub struct ParsedScript {
     pub tree: Tree,
     /// The names resolved to members of script classes, in analysis order.
@@ -143,6 +147,9 @@ pub struct ParsedScript {
     /// Whether gdsyntax found syntax errors: the tree is then recovered,
     /// and checks that recovery may have misled stay silent.
     pub(crate) has_syntax_errors: bool,
+    /// Errors of Godot's tokenizer, with where Godot 4.6 reports them: at
+    /// the token before.
+    pub(crate) tokenizer_errors: Vec<TokenizerError>,
     /// The line of the end-of-file token: where Godot reports an error
     /// pushed without a node (its parser's last token).
     pub(crate) eof_line: i32,
@@ -183,6 +190,7 @@ impl ParsedScript {
             failing_bodies: Default::default(),
             is_tool: false,
             has_syntax_errors: false,
+            tokenizer_errors: Vec::new(),
             eof_line: 1,
             head: None,
             external_waits: Default::default(),
@@ -252,6 +260,20 @@ impl ParsedScript {
             w.code = "STANDALONE_EXPRESSION";
             latest
         });
+        if version < crate::engine::GodotVersion::V4_7 {
+            // Godot 4.6's parser puts the tokenizer's errors where the
+            // previous token is (`push_error(current.literal)`).
+            for e in &mut self.errors {
+                if let Some((_, (line, column))) =
+                    self.tokenizer_errors.iter().find(|((l, c, m), _)| {
+                        *l == e.start_line && *c == e.start_column && *m == e.message
+                    })
+                {
+                    e.start_line = *line;
+                    e.start_column = *column;
+                }
+            }
+        }
         if !latest {
             for e in &mut self.errors {
                 if e.message.starts_with("Expected \":\" after \"")
