@@ -20,7 +20,7 @@
 use crate::ast::*;
 use crate::script::{
     AT_CLASS, AT_SCRIPT, AT_STANDALONE, ParsedScript, ParserError, annotation_applies_to,
-    capitalize, local_kind_name, member_type_name,
+    annotation_info, capitalize, local_kind_name, member_type_name,
 };
 use crate::variant::Variant;
 use gdsyntax::SyntaxKind::{self, *};
@@ -1536,6 +1536,27 @@ impl Lowerer<'_> {
             for e in expressions(&args) {
                 let e = self.expression(&e);
                 arguments.push(self.wrap_if(node.is_broken(), e));
+            }
+        }
+        // `validate_annotation_arguments()`, at the last token read.
+        if !node.is_broken()
+            && let Some((name, count, defaults, vararg, _)) = annotation_info(t.text())
+        {
+            let given = arguments.len();
+            let message = if !vararg && given > *count {
+                Some(format!(
+                    "Annotation \"{name}\" requires at most {count} arguments, but {given} were given."
+                ))
+            } else if given < count - defaults {
+                Some(format!(
+                    "Annotation \"{name}\" requires at least {} arguments, but {given} were given.",
+                    count - defaults
+                ))
+            } else {
+                None
+            };
+            if let Some(message) = message {
+                self.error(message, bounds.end);
             }
         }
         if let Kind::Annotation { arguments: a, .. } = &mut self.p.tree[annotation].kind {
