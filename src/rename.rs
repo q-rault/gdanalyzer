@@ -127,15 +127,59 @@ pub fn rename(
             edits: Vec::new(),
         });
     }
-    let edits = match symbol_at(&script, at)? {
+    let (edits, doubts) = occurrences(project, path, &script, at, &old_name, Some(new_name))?;
+    if !doubts.is_empty() {
+        return Err(RenameError::Doubts(doubts));
+    }
+    Ok(Renamed { old_name, edits })
+}
+
+/// Where a symbol is declared and used, as a rename would find it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct References {
+    pub name: String,
+    /// The declaration and every use the analysis resolved to the symbol.
+    pub places: Vec<Edit>,
+    /// Places that may use it, which the analysis can't tell about.
+    pub maybe: Vec<Doubt>,
+}
+
+/// The declaration and uses of the symbol whose name is at byte `offset`
+/// of the script at `path`, with the places the analysis can't tell
+/// about: what `rename` would change, and what would stop it.
+pub fn references(project: &Project, path: &str, offset: usize) -> Result<References, RenameError> {
+    let script = project.analyzed(path).ok_or(RenameError::NotFound)?;
+    if !script.errors.is_empty() {
+        return Err(RenameError::ScriptHasErrors(path.to_string()));
+    }
+    let at = identifier_at(&script, offset).ok_or(RenameError::NotFound)?;
+    let name = name_of(&script, at).ok_or(RenameError::NotFound)?;
+    let (places, maybe) = occurrences(project, path, &script, at, &name, None)?;
+    Ok(References {
+        name,
+        places,
+        maybe,
+    })
+}
+
+/// The occurrences of the symbol named at `at`, and the doubts. With a
+/// `new_name`, also checks it is free where the symbol is visible.
+fn occurrences(
+    project: &Project,
+    path: &str,
+    script: &ParsedScript,
+    at: NodeId,
+    old_name: &str,
+    new_name: Option<&str>,
+) -> Result<(Vec<Edit>, Vec<Doubt>), RenameError> {
+    match symbol_at(script, at)? {
         Symbol::Local(declaration) => {
-            rename_local(project, path, &script, declaration, &old_name, new_name)?
+            rename_local(project, path, script, declaration, old_name, new_name)
         }
         Symbol::Member(declaring, declaration) => {
-            rename_member(project, &declaring, declaration, &old_name, new_name)?
+            rename_member(project, &declaring, declaration, old_name, new_name)
         }
-    };
-    Ok(Renamed { old_name, edits })
+    }
 }
 
 fn check_name(name: &str) -> Result<(), RenameError> {
@@ -274,8 +318,8 @@ fn rename_local(
     script: &ParsedScript,
     declaration: NodeId,
     old_name: &str,
-    new_name: &str,
-) -> Result<Vec<Edit>, RenameError> {
+    new_name: Option<&str>,
+) -> Result<(Vec<Edit>, Vec<Doubt>), RenameError> {
     let source = project.source(path).ok_or(RenameError::NotFound)?;
     let name_node = declaration_name(script, declaration).ok_or(RenameError::NotFound)?;
     // The function (or class body) around it: the new name must be free
@@ -288,7 +332,9 @@ fn rename_local(
         .filter(|n| matches!(n.kind, Kind::Function(_) | Kind::Lambda { .. }))
         .filter(|n| n.span.contains_range(span))
         .min_by_key(|n| n.span.len());
-    if let Some(function) = function {
+    if let Some(new_name) = new_name
+        && let Some(function) = function
+    {
         let taken = script.tree.nodes.iter().any(|n| {
             function.span.contains_range(n.span)
                 && matches!(&n.kind, Kind::Identifier { name, .. } if name == new_name)
@@ -299,8 +345,11 @@ fn rename_local(
             )));
         }
     }
-    member_name_free(project, path, new_name)?;
+    if let Some(new_name) = new_name {
+        member_name_free(project, path, new_name)?;
+    }
     let mut edits = Vec::new();
+    let mut doubts = Vec::new();
     edits.extend(edit_at(script, &source, name_node, old_name));
     for (i, n) in script.tree.nodes.iter().enumerate() {
         if let Kind::Identifier {
@@ -317,19 +366,17 @@ fn rename_local(
         {
             match edit_at(script, &source, NodeId(i as u32), old_name) {
                 Some(edit) => edits.push(edit),
-                None => {
-                    return Err(RenameError::Doubts(vec![Doubt {
-                        path: path.to_string(),
-                        line: n.start_line,
-                        reason: "the name isn't written there as it is declared".to_string(),
-                    }]));
-                }
+                None => doubts.push(Doubt {
+                    path: path.to_string(),
+                    line: n.start_line,
+                    reason: "the name isn't written there as it is declared".to_string(),
+                }),
             }
         }
     }
     edits.sort();
     edits.dedup();
-    Ok(edits)
+    Ok((edits, doubts))
 }
 
 /// The scripts a script's class extends, from the script itself up, and
@@ -479,8 +526,8 @@ fn rename_member(
     declaring: &str,
     declaration: NodeId,
     old_name: &str,
-    new_name: &str,
-) -> Result<Vec<Edit>, RenameError> {
+    new_name: Option<&str>,
+) -> Result<(Vec<Edit>, Vec<Doubt>), RenameError> {
     let script = project.analyzed(declaring).ok_or(RenameError::NotFound)?;
     if !script.errors.is_empty() {
         return Err(RenameError::ScriptHasErrors(declaring.to_string()));
@@ -512,7 +559,9 @@ fn rename_member(
         }
         _ => {}
     }
-    member_name_free(project, declaring, new_name)?;
+    if let Some(new_name) = new_name {
+        member_name_free(project, declaring, new_name)?;
+    }
 
     let source = project.source(declaring).ok_or(RenameError::NotFound)?;
     let name_node = declaration_name(&script, declaration).ok_or(RenameError::NotFound)?;
@@ -531,7 +580,7 @@ fn rename_member(
         let Some(text) = project.source(&path) else {
             continue;
         };
-        if !text.contains(old_name) && !text.contains(new_name) {
+        if !text.contains(old_name) && new_name.is_none_or(|new| !text.contains(new)) {
             continue;
         }
         let Some(other) = project.analyzed(&path) else {
@@ -541,7 +590,10 @@ fn rename_member(
         // one not declared again (an override to rename with it).
         let (bases, _) = chain(project, &path);
         let related = bases.iter().any(|b| b == declaring) && path != declaring;
-        if related && main_class_member(project, &path, new_name) {
+        if let Some(new_name) = new_name
+            && related
+            && main_class_member(project, &path, new_name)
+        {
             return Err(RenameError::Taken(format!(
                 "{path} has a member \"{new_name}\""
             )));
@@ -640,10 +692,7 @@ fn rename_member(
             }
         }
     }
-    if !doubts.is_empty() {
-        return Err(RenameError::Doubts(doubts.into_iter().collect()));
-    }
-    Ok(edits.into_iter().collect())
+    Ok((edits.into_iter().collect(), doubts.into_iter().collect()))
 }
 
 /// `source` with the edits of one script applied.
@@ -764,5 +813,33 @@ mod tests {
             renamed(&p, "res://a.gd", a, "speed", "Node2D"),
             Err(RenameError::Taken(_))
         ));
+    }
+
+    #[test]
+    fn references_list_uses_and_doubts() {
+        let enemy = "class_name Enemy\nextends Node\n\n\nfunc hit() -> void:\n\tpass\n";
+        let game = "extends Node\n\n\nfunc f(e: Enemy, x) -> void:\n\te.hit()\n\tx.hit()\n";
+        let p = project(&[("res://enemy.gd", enemy), ("res://game.gd", game)]);
+        let found = references(&p, "res://enemy.gd", enemy.find("hit").unwrap()).unwrap();
+        assert_eq!(found.name, "hit");
+        let places: Vec<_> = found
+            .places
+            .iter()
+            .map(|e| (e.path.as_str(), e.line))
+            .collect();
+        assert_eq!(places, [("res://enemy.gd", 5), ("res://game.gd", 5)]);
+        let maybe: Vec<_> = found
+            .maybe
+            .iter()
+            .map(|d| (d.path.as_str(), d.line))
+            .collect();
+        assert_eq!(maybe, [("res://game.gd", 6)]);
+        // A local: its declaration and uses, from any of them.
+        let local = "extends Node\n\n\nfunc f() -> void:\n\tvar n := 1\n\tprint(n + n)\n";
+        let p = project(&[("res://a.gd", local)]);
+        let found = references(&p, "res://a.gd", local.rfind("n)").unwrap()).unwrap();
+        let lines: Vec<_> = found.places.iter().map(|e| e.line).collect();
+        assert_eq!(lines, [5, 6, 6]);
+        assert!(found.maybe.is_empty());
     }
 }
