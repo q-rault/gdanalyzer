@@ -1168,3 +1168,31 @@ func f() -> void:\n\
     p.set_godot_version(GodotVersion::V4_6);
     assert_eq!(line_of(&p), 6);
 }
+
+#[test]
+fn godot_4_8_checks_declared_names_in_its_linter() {
+    // Godot 4.7's parser checks every identifier `parse_identifier()` reads,
+    // attribute names too, even in a script with errors; 4.8's linter only
+    // checks declared names, once the script has no error.
+    use gdanalyzer::engine::GodotVersion;
+    let source = "extends Node\nvar pοrt := 1\nfunc f() -> void:\n\tprint(self.pοrt)\n";
+    let broken = format!("{source}\tvar wrong: int = \"a\"\n");
+    let mut p = project(&[]);
+    let lines = |p: &gdanalyzer::project::Project, source: &str| {
+        let (script, _) = p.analyze_source(source, "res://a.gd");
+        let mut lines: Vec<i32> = script
+            .warnings
+            .iter()
+            .filter(|w| w.code == "CONFUSABLE_IDENTIFIER")
+            .map(|w| w.start_line)
+            .collect();
+        lines.dedup();
+        lines
+    };
+    p.set_godot_version(GodotVersion::V4_7);
+    assert_eq!(lines(&p, source), [2, 4]);
+    assert_eq!(lines(&p, &broken), [2, 4]);
+    p.set_godot_version(GodotVersion::V4_8);
+    assert_eq!(lines(&p, source), [2]);
+    assert_eq!(lines(&p, &broken), Vec::<i32>::new());
+}
