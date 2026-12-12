@@ -15,15 +15,10 @@
   "missed_errors": [],
   "warnings": {
     "godot": 2906,
-    "found": 2905,
+    "found": 2906,
     "false": 0
   },
-  "missed_warnings": [
-    {
-      "code": "inferred-declaration",
-      "count": 1
-    }
-  ],
+  "missed_warnings": [],
   "mutations": {
     "rounds": 3,
     "by_mutation": {
@@ -64,31 +59,31 @@
   },
   "types": {
     "expressions": 79167,
-    "expressions_typed": 78246,
-    "expressions_typed_percent": 98.8,
+    "expressions_typed": 78790,
+    "expressions_typed_percent": 99.5,
     "scripts": 483,
-    "scripts_fully_typed": 351,
-    "scripts_fully_typed_percent": 72.6,
+    "scripts_fully_typed": 393,
+    "scripts_fully_typed_percent": 81.3,
     "unknown_by_kind": [
       {
-        "count": 281,
-        "kind": "Identifier"
+        "count": 118,
+        "kind": "BinaryOp"
       },
       {
-        "count": 249,
+        "count": 89,
         "kind": "Subscript"
       },
       {
-        "count": 171,
-        "kind": "Assignment"
-      },
-      {
-        "count": 162,
-        "kind": "BinaryOp"
+        "count": 87,
+        "kind": "Identifier"
       },
       {
         "count": 36,
         "kind": "UnaryOp"
+      },
+      {
+        "count": 25,
+        "kind": "Assignment"
       },
       {
         "count": 20,
