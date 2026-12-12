@@ -701,8 +701,11 @@ impl Lowerer<'_> {
     fn identifier(&mut self, t: &CToken) -> NodeId {
         let id = self.identifier_ref(t);
         if crate::confusable::spoof_check(t.text()) {
-            self.p
-                .push_warning(id, "CONFUSABLE_IDENTIFIER", vec![t.text().to_string()]);
+            self.p.push_warning(
+                id,
+                crate::script::PARSER_CONFUSABLE_IDENTIFIER,
+                vec![t.text().to_string()],
+            );
         }
         id
     }

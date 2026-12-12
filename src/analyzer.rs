@@ -622,8 +622,41 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Godot 4.8's `GDScriptLinter`, which runs once the script is analyzed
-    /// without errors: `ONREADY_WITH_CAST`.
+    /// without errors: `CONFUSABLE_IDENTIFIER` on declared names, and
+    /// `ONREADY_WITH_CAST`.
     fn lint(&mut self) {
+        let declared: Vec<NodeId> = self
+            .p
+            .tree
+            .nodes
+            .iter()
+            .flat_map(|n| match &n.kind {
+                Kind::Class(c) => c.identifier.into_iter().collect(),
+                Kind::Variable { a, .. } | Kind::Constant(a) | Kind::Parameter(a) => {
+                    vec![a.identifier]
+                }
+                Kind::Function(f) => f.identifier.into_iter().collect(),
+                Kind::Signal { identifier, .. } => vec![*identifier],
+                Kind::For { variable, .. } => variable.iter().copied().collect(),
+                Kind::Enum { identifier, values } => identifier
+                    .iter()
+                    .copied()
+                    .chain(values.iter().map(|v| v.identifier))
+                    .collect(),
+                Kind::Pattern {
+                    kind: PatternKind::Bind,
+                    node,
+                    ..
+                } => node.iter().copied().collect(),
+                _ => vec![],
+            })
+            .collect();
+        for identifier in declared {
+            let name = self.name(identifier);
+            if self.node(identifier).start_line != -1 && crate::confusable::spoof_check(&name) {
+                self.warn(identifier, "CONFUSABLE_IDENTIFIER", vec![name]);
+            }
+        }
         let casts: Vec<(NodeId, String)> = self
             .p
             .tree

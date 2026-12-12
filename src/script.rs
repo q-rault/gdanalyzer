@@ -24,6 +24,11 @@ pub struct Warning {
 /// [`ParsedScript::follow_godot`] knows the Godot version.
 pub(crate) const STANDALONE_STRING: &str = "STANDALONE_STRING";
 
+/// The code lowering gives `CONFUSABLE_IDENTIFIER` on an identifier
+/// `parse_identifier()` reads, until [`ParsedScript::follow_godot`] knows the
+/// Godot version: Godot 4.8 checks declared names in its linter instead.
+pub(crate) const PARSER_CONFUSABLE_IDENTIFIER: &str = "PARSER_CONFUSABLE_IDENTIFIER";
+
 // Annotation target kinds.
 pub const AT_SCRIPT: u32 = 1;
 pub const AT_CLASS: u32 = 2;
@@ -254,6 +259,10 @@ impl ParsedScript {
     pub fn follow_godot(&mut self, version: crate::engine::GodotVersion) {
         let latest = version >= crate::engine::GodotVersion::V4_8;
         self.pending_warnings.retain_mut(|w| {
+            if w.code == PARSER_CONFUSABLE_IDENTIFIER {
+                w.code = "CONFUSABLE_IDENTIFIER";
+                return !latest;
+            }
             if w.code != STANDALONE_STRING {
                 return true;
             }
@@ -288,6 +297,10 @@ impl ParsedScript {
     /// `apply_pending_warnings()`: drops ignored warnings, sorts the others by line.
     pub fn apply_pending_warnings(&mut self) {
         for mut w in std::mem::take(&mut self.pending_warnings) {
+            if w.code == PARSER_CONFUSABLE_IDENTIFIER {
+                // No `follow_godot`: the latest Godot checks in its linter.
+                continue;
+            }
             if w.code == STANDALONE_STRING {
                 // No `follow_godot`: the latest Godot's warning.
                 w.code = "STANDALONE_EXPRESSION";
