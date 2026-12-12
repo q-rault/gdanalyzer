@@ -35,6 +35,89 @@ fn global_classes() -> &'static HashSet<String> {
     GLOBAL_CLASSES.get_or_init(HashSet::new)
 }
 
+/// The utility functions Godot evaluates on constant arguments while
+/// analyzing (`Variant::UTILITY_FUNC_TYPE_MATH`, the same in 4.6 to 4.8).
+const MATH_UTILITIES: [&str; 78] = [
+    "abs",
+    "absf",
+    "absi",
+    "acos",
+    "acosh",
+    "angle_difference",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "bezier_derivative",
+    "bezier_interpolate",
+    "ceil",
+    "ceilf",
+    "ceili",
+    "clamp",
+    "clampf",
+    "clampi",
+    "cos",
+    "cosh",
+    "cubic_interpolate",
+    "cubic_interpolate_angle",
+    "cubic_interpolate_angle_in_time",
+    "cubic_interpolate_in_time",
+    "db_to_linear",
+    "deg_to_rad",
+    "ease",
+    "exp",
+    "floor",
+    "floorf",
+    "floori",
+    "fmod",
+    "fposmod",
+    "inverse_lerp",
+    "is_equal_approx",
+    "is_finite",
+    "is_inf",
+    "is_nan",
+    "is_zero_approx",
+    "lerp",
+    "lerp_angle",
+    "lerpf",
+    "linear_to_db",
+    "log",
+    "max",
+    "maxf",
+    "maxi",
+    "min",
+    "minf",
+    "mini",
+    "move_toward",
+    "nearest_po2",
+    "pingpong",
+    "posmod",
+    "pow",
+    "rad_to_deg",
+    "remap",
+    "rotate_toward",
+    "round",
+    "roundf",
+    "roundi",
+    "sign",
+    "signf",
+    "signi",
+    "sin",
+    "sinh",
+    "smoothstep",
+    "snapped",
+    "snappedf",
+    "snappedi",
+    "sqrt",
+    "step_decimals",
+    "tan",
+    "tanh",
+    "wrap",
+    "wrapf",
+    "wrapi",
+];
+
 /// GDScript's own utility functions (`GDScriptUtilityFunctions`) and their
 /// return types, plus `preload` and `assert` (`get_public_functions`).
 const GDSCRIPT_FUNCTIONS: &[(&str, &str)] = &[
@@ -3921,9 +4004,23 @@ impl<'a> Analyzer<'a> {
             if a.infer_datatype || is_constant {
                 // No warning on a type import (`const Enemy = preload(...)`),
                 // whose type can't be written; unknown when the value's type is.
-                let import = match a.initializer.filter(|_| is_constant).map(|i| self.dt(i)) {
-                    Some(t) if t.unknown => None,
-                    Some(t) => Some(t.is_meta_type),
+                let import = match a
+                    .initializer
+                    .filter(|_| is_constant)
+                    .map(|i| (i, self.dt(i)))
+                {
+                    // An operation or a literal is never a type.
+                    Some((i, t)) if t.unknown => (matches!(
+                        self.node(i).kind,
+                        Kind::UnaryOp { .. }
+                            | Kind::BinaryOp { .. }
+                            | Kind::Literal { .. }
+                            | Kind::TypeTest { .. }
+                            | Kind::Array { .. }
+                            | Kind::Dictionary { .. }
+                    ))
+                    .then_some(false),
+                    Some((_, t)) => Some(t.is_meta_type),
                     None => Some(false),
                 };
                 if import == Some(false) {
@@ -6338,6 +6435,11 @@ impl<'a> Analyzer<'a> {
         }
         let value_type = self.dt(v);
         if value_type.unknown || !Self::checkable(&value_type) {
+            // Godot may downgrade a weak variable given a value the port
+            // can't type: its type isn't followed after this.
+            if !assignee_type.is_hard_type() && !assignee_type.is_variant() {
+                self.set_source_type(a, DataType::unknown());
+            }
             return self.set_dt(expr, DataType::unknown());
         }
         let assignee_is_variant = assignee_type.is_variant();
@@ -6491,6 +6593,18 @@ impl<'a> Analyzer<'a> {
     /// loop variable an expression names (`x`, `obj.x`) is a Variant from
     /// now on, as its weak type turned out wrong.
     fn downgrade_node_type_source(&mut self, expr: NodeId) {
+        // A Variant with no type source, as Godot's default `DataType`.
+        let variant = DataType {
+            kind: TypeKind::Variant,
+            type_source: TypeSource::Undetected,
+            ..Default::default()
+        };
+        self.set_source_type(expr, variant);
+    }
+
+    /// Sets the type of the variable, parameter or iterator `expr` reads,
+    /// as `downgrade_node_type_source` does.
+    fn set_source_type(&mut self, expr: NodeId, datatype: DataType) {
         let identifier = match self.node(expr).kind {
             Kind::Identifier { .. } => expr,
             Kind::Subscript {
@@ -6500,27 +6614,26 @@ impl<'a> Analyzer<'a> {
             } => attribute,
             _ => return,
         };
-        let Kind::Identifier {
-            source:
-                IdentifierSource::MemberVariable
-                | IdentifierSource::FunctionParameter
-                | IdentifierSource::LocalVariable
-                | IdentifierSource::LocalIterator,
-            source_node: Some(source),
-            ..
-        } = self.node(identifier).kind
-        else {
-            return;
-        };
-        // A Variant with no type source, as Godot's default `DataType`.
-        self.set_dt(
-            source,
-            DataType {
-                kind: TypeKind::Variant,
-                type_source: TypeSource::Undetected,
-                ..Default::default()
+        let source = match self.node(identifier).kind {
+            Kind::Identifier {
+                source:
+                    IdentifierSource::MemberVariable
+                    | IdentifierSource::FunctionParameter
+                    | IdentifierSource::LocalVariable
+                    | IdentifierSource::LocalIterator,
+                source_node: Some(source),
+                ..
+            } => source,
+            // A member of this script, by its bare name.
+            _ if identifier == expr => match self.member_variable_of(identifier) {
+                Some(member) => member,
+                None => return,
             },
-        );
+            _ => return,
+        };
+        let declared = self.dt(source);
+        self.p.declared_types.entry(source).or_insert(declared);
+        self.set_dt(source, datatype);
     }
 
     /// A type named in the extension API, for an argument or a return
@@ -6889,9 +7002,22 @@ impl<'a> Analyzer<'a> {
                 is_coroutine: false,
             }));
         }
-        if function_name.starts_with('_') {
-            // Object's other virtual methods (`_notification`, `_get`...)
-            // aren't in the extension API.
+        // Object's other virtual methods (`BIND_OBJ_CORE_METHOD`, the same
+        // in Godot 4.6 to 4.8) aren't in the extension API; Godot finds them.
+        if matches!(
+            function_name,
+            "_get"
+                | "_get_property_list"
+                | "_iter_get"
+                | "_iter_init"
+                | "_iter_next"
+                | "_notification"
+                | "_property_can_revert"
+                | "_property_get_revert"
+                | "_set"
+                | "_to_string"
+                | "_validate_property"
+        ) {
             return SigLookup::Unknown;
         }
         SigLookup::NotFound
@@ -6999,6 +7125,18 @@ impl<'a> Analyzer<'a> {
         arguments: &[NodeId],
     ) -> bool {
         if sig.vararg {
+            // `min` and `max`, Godot's variadic math functions, take two
+            // arguments at least.
+            if matches!(function_name, "min" | "max") && arguments.len() < 2 {
+                self.push_error(
+                    format!(
+                        "Too few arguments for \"{function_name}()\" call. Expected at least 2 but received {}.",
+                        arguments.len()
+                    ),
+                    call,
+                );
+                return false;
+            }
             return true;
         }
         let expected = sig.params.len();
@@ -7031,6 +7169,27 @@ impl<'a> Analyzer<'a> {
     /// depends on the arguments' types. Whether the call succeeds.
     fn call_utility_on_constants(&mut self, function_name: &str, arguments: &[NodeId]) -> bool {
         use VariantType::*;
+        // On numbers, `min`, `max`, `clamp` and the math functions taking
+        // `int` or `float` succeed: Godot folds them.
+        let numeric = |t: &DataType| {
+            !t.unknown
+                && t.is_hard_type()
+                && (t.kind == TypeKind::Enum
+                    || t.kind == TypeKind::Builtin && matches!(t.builtin_type, Int | Float))
+        };
+        let takes_numbers = matches!(function_name, "min" | "max" | "clamp")
+            || MATH_UTILITIES.contains(&function_name)
+                && self
+                    .e
+                    .utility_functions
+                    .get(function_name)
+                    .is_some_and(|m| {
+                        !m.is_vararg && m.args.iter().all(|a| a == "int" || a == "float")
+                    });
+        if takes_numbers && !arguments.is_empty() && arguments.iter().all(|a| numeric(&self.dt(*a)))
+        {
+            return true;
+        }
         let [arg] = arguments else {
             return false;
         };
@@ -7441,7 +7600,8 @@ impl<'a> Analyzer<'a> {
                             | "is_instance_of"
                     )
                 } else {
-                    true // Math functions are; the others aren't evaluated either way.
+                    // The others are only checked, constants or not.
+                    MATH_UTILITIES.contains(&function_name.as_str())
                 };
                 if !(all_constant && is_const_function) {
                     self.validate_call_arg(expr, &function_name, &sig, &arguments);
@@ -7823,6 +7983,31 @@ impl<'a> Analyzer<'a> {
                         .get(base_type.builtin_type.name())
                         .and_then(|b| b.members.get(function_name))
                         .map(|t| self.engine_type(t)),
+                    // `reduce_identifier_from_base` on a built-in type:
+                    // its constants, enum values and enums.
+                    TypeKind::Builtin => {
+                        let b = self.e.builtins.get(base_type.builtin_type.name());
+                        let constant = b.and_then(|b| b.constants.get(function_name)).cloned();
+                        let is_enum = b.is_some_and(|b| {
+                            b.enums.contains(function_name)
+                                || b.enum_members
+                                    .values()
+                                    .any(|v| v.iter().any(|(n, _)| n == function_name))
+                        });
+                        match constant {
+                            Some(t) => Some(self.engine_type(&t)),
+                            None if is_enum => return,
+                            None => {
+                                if base_type.is_hard_type() {
+                                    self.push_error(
+                                        format!("Cannot find member \"{function_name}\" in base \"{base_type}\"."),
+                                        at,
+                                    );
+                                }
+                                None
+                            }
+                        }
+                    }
                     TypeKind::Variant => None,
                     _ => return,
                 };
@@ -8092,7 +8277,7 @@ impl<'a> Analyzer<'a> {
     /// has: a call's result, or a local variable, parameter or loop
     /// variable, which Godot turns into a Variant when a value of another
     /// type is assigned to it (`downgrade_node_type_source`).
-    fn weak_base_is_exact(&self, callee: NodeId) -> bool {
+    fn weak_base_is_exact(&mut self, callee: NodeId) -> bool {
         let Kind::Subscript { base: Some(b), .. } = self.node(callee).kind else {
             return false;
         };
@@ -8106,7 +8291,34 @@ impl<'a> Analyzer<'a> {
                     source_node: Some(_),
                     ..
                 }
-        )
+        ) || self.member_variable_of(b).is_some()
+    }
+
+    /// The variable of this script a bare identifier names: members are
+    /// found at analysis, so their identifiers keep an undefined source.
+    fn member_variable_of(&mut self, identifier: NodeId) -> Option<NodeId> {
+        let Kind::Identifier {
+            name,
+            source: IdentifierSource::Undefined,
+            ..
+        } = &self.node(identifier).kind
+        else {
+            return None;
+        };
+        if self.undeclared.contains(&identifier) {
+            return None;
+        }
+        let name = name.clone();
+        let base = self.current_class_instance_type();
+        match self.lookup_in_class(&base, &name, false) {
+            Lookup::Found(hit)
+                if matches!(hit.kind, HitKind::Member(MemberKind::Variable))
+                    && hit.external.is_none() =>
+            {
+                hit.local_node
+            }
+            _ => None,
+        }
     }
 
     /// `reduce_attribute` on a class or a native class: the member's lookup.

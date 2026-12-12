@@ -80,7 +80,9 @@ const ANNOTATIONS: &[(&str, usize, usize, bool, u32)] = &[
     ("@rpc", 4, 4, false, AT_FUNCTION),
 ];
 
-fn annotation_info(name: &str) -> Option<&'static (&'static str, usize, usize, bool, u32)> {
+pub(crate) fn annotation_info(
+    name: &str,
+) -> Option<&'static (&'static str, usize, usize, bool, u32)> {
     ANNOTATIONS.iter().find(|a| a.0 == name)
 }
 
@@ -155,6 +157,9 @@ pub struct ParsedScript {
     /// Errors of Godot's tokenizer, with where Godot 4.6 reports them: at
     /// the token before.
     pub(crate) tokenizer_errors: Vec<TokenizerError>,
+    /// The type a declaration had before the analysis downgraded it
+    /// (`downgrade_node_type_source`): what "Add the type" writes.
+    pub(crate) declared_types: std::collections::HashMap<NodeId, crate::types::DataType>,
     /// The line of the end-of-file token: where Godot reports an error
     /// pushed without a node (its parser's last token).
     pub(crate) eof_line: i32,
@@ -196,6 +201,7 @@ impl ParsedScript {
             is_tool: false,
             has_syntax_errors: false,
             tokenizer_errors: Vec::new(),
+            declared_types: std::collections::HashMap::new(),
             eof_line: 1,
             head: None,
             external_waits: Default::default(),

@@ -99,7 +99,11 @@ pub fn declarations(project: Option<&Project>, script: &ParsedScript) -> Vec<Inf
             } => (DeclarationKind::LoopVariable, *v, false, v.0 as usize),
             _ => continue,
         };
-        let inferred = tree.nodes[typed_node].datatype.clone();
+        let inferred = script
+            .declared_types
+            .get(&crate::ast::NodeId(typed_node as u32))
+            .unwrap_or(&tree.nodes[typed_node].datatype)
+            .clone();
         // Nothing inferred: unknown to the port, or a `Variant`.
         if inferred.unknown || matches!(inferred.kind, TypeKind::Unresolved | TypeKind::Variant) {
             continue;

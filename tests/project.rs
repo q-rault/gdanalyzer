@@ -1195,4 +1195,81 @@ fn godot_4_8_checks_declared_names_in_its_linter() {
     p.set_godot_version(GodotVersion::V4_8);
     assert_eq!(lines(&p, source), [2]);
     assert_eq!(lines(&p, &broken), Vec::<i32>::new());
+fn closes_the_last_gaps_found_on_the_demos() {
+    // Each case was checked against Godot 4.7.2.
+    use gdanalyzer::engine::GodotVersion;
+    let mut p = project(&[(
+        "res://walker.gd",
+        "class_name Walker\nextends Node2D\nfunc _ready() -> void:\n\tpass\n",
+    )]);
+    p.set_godot_version(GodotVersion::V4_7);
+    let codes = |source: &str| {
+        let (script, _) = p.analyze_source(source, "res://a.gd");
+        let mut found: Vec<(i32, String)> = script
+            .errors
+            .iter()
+            .map(|e| (e.start_line, e.message.clone()))
+            .chain(
+                script
+                    .warnings
+                    .iter()
+                    .map(|w| (w.start_line, w.code.to_string())),
+            )
+            .collect();
+        found.sort();
+        found
+    };
+    // A weak member's method gives its type; a member given a value of
+    // another type, or one the port can't type, becomes a Variant.
+    let members = "extends Node\nvar kept = Vector2(1, 0)\nvar down = Vector2(1, 0)\n\
+func a() -> void:\n\tdown = \"text\"\n\
+func b() -> void:\n\tprint(rad_to_deg(kept.angle()))\n\tprint(rad_to_deg(down.angle()))\n";
+    let found = codes(members);
+    assert!(
+        !found.contains(&(7, "UNSAFE_CALL_ARGUMENT".into())),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&(8, "UNSAFE_CALL_ARGUMENT".into())),
+        "{found:?}"
+    );
+    // Math functions on constants are folded, so the constructor too.
+    let found = codes("extends Node\nfunc f() -> void:\n\tprint(int(min(JOY_AXIS_MAX, 10)))\n");
+    assert!(found.is_empty(), "{found:?}");
+    // Godot calls them, which checks the argument count.
+    let found = codes("extends Node\nfunc f() -> void:\n\tprint(max(0))\n");
+    assert_eq!(
+        found,
+        [(
+            3,
+            "Too few arguments for \"max()\" call. Expected at least 2 but received 1.".into()
+        )]
+    );
+    // An operation is never a type import.
+    let found = codes("extends Node\nconst U = preload(\"res://missing.gd\")\nconst N = not U\n");
+    assert!(
+        found.contains(&(3, "INFERRED_DECLARATION".into())),
+        "{found:?}"
+    );
+    let found = codes("extends Node\n@export_range(1) var id := 1\n");
+    assert_eq!(
+        found,
+        [(
+            2,
+            "Annotation \"@export_range\" requires at least 2 arguments, but 1 were given.".into()
+        )]
+    );
+    let found = codes("extends Walker\nfunc _ready() -> void:\n\tsuper._readyx()\n");
+    assert_eq!(
+        found,
+        [(3, "Function \"_readyx()\" not found in base Walker.".into())]
+    );
+    let found = codes("extends Node\nfunc f() -> void:\n\tprint(Color.from_hsvx(0.1, 0.4, 1.0))\n");
+    assert_eq!(
+        found[0],
+        (
+            3,
+            "Cannot find member \"from_hsvx\" in base \"Color\".".into()
+        )
+    );
 }
