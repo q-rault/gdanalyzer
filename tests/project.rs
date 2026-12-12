@@ -1107,7 +1107,10 @@ const P = U + 1\n\
 const D = U in [null]\n\
 func f() -> void:\n\
 \tvar q: bool = Q\n\
-\tprint(q, R, L, P, D)\n";
+\tprint(q, R, L, P, D)\n\
+\tvar b: bool = D\n\
+\tprint(b, N)\n\
+const N = U in Vector2(1, 2)\n";
     let root =
         std::env::temp_dir().join(format!("gdanalyzer-null-object-4-6-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -1120,6 +1123,8 @@ func f() -> void:\n\
         ">> ERROR at line 5: Invalid base object for 'in' in operator in.",
         ">> ERROR at line 6: Invalid operands to operator +, Object and int.",
         ">> ERROR at line 7: Assigned value for constant \"D\" isn't a constant expression.",
+        ">> ERROR at line 11: Cannot assign a value of type \"null\" as \"bool\".",
+        ">> ERROR at line 13: Invalid operands to operator in, Object and Vector2.",
     ] {
         assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
     }
@@ -1275,4 +1280,50 @@ func b() -> void:\n\tprint(rad_to_deg(kept.angle()))\n\tprint(rad_to_deg(down.an
             "Cannot find member \"from_hsvx\" in base \"Color\".".into()
         )
     );
+}
+
+#[test]
+fn math_functions_check_their_constant_arguments() {
+    // Checked against Godot 4.6.3 and 4.7.2.
+    use gdanalyzer::engine::GodotVersion;
+    for version in [GodotVersion::V4_6, GodotVersion::V4_7, GodotVersion::V4_8] {
+        let mut p = project(&[]);
+        p.set_godot_version(version);
+        let source = "extends Node\nfunc f() -> void:\n\
+\tprint(log(true))\n\tprint(log(\"a\"))\n\tprint(max(1, true))\n\
+\tprint(clamp(1, \"a\", 2))\n\tprint(sqrt(null))\n\tprint(min(1, 2, Color()))\n\
+\tprint(posmod(1, 2.5))\n";
+        let (script, _) = p.analyze_source(source, "res://a.gd");
+        let errors: Vec<(i32, &str)> = script
+            .errors
+            .iter()
+            .map(|e| (e.start_line, e.message.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (
+                    4,
+                    "Invalid argument for \"log()\" function: argument 1 should be \"float\" but is \"String\"."
+                ),
+                (
+                    5,
+                    "Invalid argument for \"max()\" function: argument 2 should be \"float\" but is \"bool\"."
+                ),
+                (
+                    6,
+                    "Invalid argument for \"clamp()\" function: argument 2 should be \"int\" but is \"String\"."
+                ),
+                (
+                    7,
+                    "Invalid argument for \"sqrt()\" function: argument 1 should be \"float\" but is \"null\"."
+                ),
+                (
+                    8,
+                    "Invalid argument for \"min()\" function: argument 3 should be \"float\" but is \"Color\"."
+                ),
+            ],
+            "{version:?}"
+        );
+    }
 }

@@ -139,6 +139,11 @@ error is now in code they don't exercise.
   `config/features`; warnings 4.7 added are not reported for 4.6. A
   scheduled job (`engine-data.yml`) checks the data against each
   release's `extension_api.json`.
+- Done: Godot 4.6.3, 4.7.2 and 4.8, the latest three series. What one
+  version does differently is a named rule in one table (`rules::Rules`,
+  `GodotVersion::rules()`), never a version number in the code: adding a
+  version is adding its row, and a rule left with the same value in every
+  supported version is removed with its code (a test says which).
 
 ## What is ported
 
