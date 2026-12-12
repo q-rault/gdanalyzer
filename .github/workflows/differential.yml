@@ -89,21 +89,21 @@ jobs:
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/differential.py --corpus --fetch --json "$RUNNER_TEMP/errors.json" --coverage-json "$RUNNER_TEMP/coverage.json" \
+          python3 scripts/differential.py --corpus --fetch --list-missed --json "$RUNNER_TEMP/errors.json" --coverage-json "$RUNNER_TEMP/coverage.json" \
             | tee "$RUNNER_TEMP/differential.txt"
       - name: Compare with Godot, every warning on
         if: always()
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/differential.py --corpus --all-warnings --json "$RUNNER_TEMP/warnings.json" \
+          python3 scripts/differential.py --corpus --all-warnings --list-missed --json "$RUNNER_TEMP/warnings.json" \
             | tee "$RUNNER_TEMP/warnings.txt"
       - name: Compare with Godot on mutated scripts
         if: always()
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/mutate.py --corpus --rounds 3 --json "$RUNNER_TEMP/mutations.json" \
+          python3 scripts/mutate.py --corpus --rounds 3 --list --json "$RUNNER_TEMP/mutations.json" \
             | tee "$RUNNER_TEMP/mutate.txt"
       - name: Summary
         if: always()
@@ -120,6 +120,15 @@ jobs:
         with:
           path: gdanalyzer-corpus/godot-results
           key: godot-results-${{ env.GODOT_VERSION }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # What each Godot reported, file by file: a miss can be read without
+      # that Godot installed.
+      - name: Upload Godot's results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-results-${{ env.GODOT_VERSION }}
+          path: gdanalyzer-corpus/godot-results
+          retention-days: 14
       # One job saves it: the others find the key taken.
       - name: Save the corpus
         if: always() && steps.corpus.outputs.cache-hit != 'true'
