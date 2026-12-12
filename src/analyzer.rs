@@ -637,7 +637,7 @@ impl<'a> Analyzer<'a> {
                 }
                 Kind::Function(f) => f.identifier.into_iter().collect(),
                 Kind::Signal { identifier, .. } => vec![*identifier],
-                Kind::For { variable, .. } => variable.into_iter().copied().collect(),
+                Kind::For { variable, .. } => variable.iter().copied().collect(),
                 Kind::Enum { identifier, values } => identifier
                     .iter()
                     .copied()
@@ -647,7 +647,7 @@ impl<'a> Analyzer<'a> {
                     kind: PatternKind::Bind,
                     node,
                     ..
-                } => node.into_iter().copied().collect(),
+                } => node.iter().copied().collect(),
                 _ => vec![],
             })
             .collect();
