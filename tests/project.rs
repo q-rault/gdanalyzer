@@ -1195,6 +1195,9 @@ fn godot_4_8_checks_declared_names_in_its_linter() {
     p.set_godot_version(GodotVersion::V4_8);
     assert_eq!(lines(&p, source), [2]);
     assert_eq!(lines(&p, &broken), Vec::<i32>::new());
+}
+
+#[test]
 fn closes_the_last_gaps_found_on_the_demos() {
     // Each case was checked against Godot 4.7.2.
     use gdanalyzer::engine::GodotVersion;
