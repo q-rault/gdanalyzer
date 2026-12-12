@@ -1,7 +1,7 @@
 {
-  "gdanalyzer": "0.10.0",
+  "gdanalyzer": "0.10.1",
   "godot": "4.8",
-  "date": "2026-12-11",
+  "date": "2026-12-12",
   "corpus": {
     "projects": 149,
     "scripts": 483
@@ -14,29 +14,13 @@
   },
   "missed_errors": [],
   "warnings": {
-    "godot": 2885,
-    "found": 2825,
+    "godot": 2906,
+    "found": 2905,
     "false": 0
   },
   "missed_warnings": [
     {
-      "code": "onready-with-cast",
-      "count": 53
-    },
-    {
       "code": "inferred-declaration",
-      "count": 4
-    },
-    {
-      "code": "untyped-declaration",
-      "count": 1
-    },
-    {
-      "code": "unsafe-call-argument",
-      "count": 1
-    },
-    {
-      "code": "return-value-discarded",
       "count": 1
     }
   ],
@@ -44,13 +28,12 @@
     "rounds": 3,
     "by_mutation": {
       "missing-method": {
-        "same message": 64,
+        "same message": 66,
         "other message": 46,
-        "missed": 3,
-        "harmless": 93
+        "harmless": 94
       },
       "undeclared-local": {
-        "same message": 165,
+        "same message": 163,
         "harmless": 5
       },
       "wrong-variable-type": {
@@ -58,51 +41,49 @@
         "other message": 23
       },
       "wrong-return-type": {
-        "same message": 249,
+        "same message": 247,
         "other message": 1
       },
       "argument-too-few": {
-        "same message": 75,
-        "harmless": 20,
-        "missed": 4
+        "same message": 81,
+        "harmless": 21
       },
       "argument-too-many": {
-        "same message": 113,
+        "same message": 114,
         "harmless": 65
       },
       "wrong-argument-type": {
-        "same message": 73,
-        "missed": 1,
+        "same message": 74,
         "harmless": 14
       }
     },
-    "godot_errors": 898,
-    "found": 890,
-    "same_message": 820,
+    "godot_errors": 896,
+    "found": 896,
+    "same_message": 826,
     "false": 0
   },
   "types": {
-    "expressions": 78173,
-    "expressions_typed": 77250,
+    "expressions": 79167,
+    "expressions_typed": 78246,
     "expressions_typed_percent": 98.8,
     "scripts": 483,
-    "scripts_fully_typed": 349,
-    "scripts_fully_typed_percent": 72.2,
+    "scripts_fully_typed": 351,
+    "scripts_fully_typed_percent": 72.6,
     "unknown_by_kind": [
       {
-        "count": 273,
+        "count": 281,
         "kind": "Identifier"
       },
       {
-        "count": 252,
+        "count": 249,
         "kind": "Subscript"
       },
       {
-        "count": 168,
+        "count": 171,
         "kind": "Assignment"
       },
       {
-        "count": 164,
+        "count": 162,
         "kind": "BinaryOp"
       },
       {
@@ -110,7 +91,7 @@
         "kind": "UnaryOp"
       },
       {
-        "count": 28,
+        "count": 20,
         "kind": "Call"
       },
       {
