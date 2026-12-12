@@ -89,21 +89,21 @@ jobs:
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/differential.py --corpus --fetch --json "$RUNNER_TEMP/errors.json" --coverage-json "$RUNNER_TEMP/coverage.json" \
+          python3 scripts/differential.py --corpus --fetch --list-missed --json "$RUNNER_TEMP/errors.json" --coverage-json "$RUNNER_TEMP/coverage.json" \
             | tee "$RUNNER_TEMP/differential.txt"
       - name: Compare with Godot, every warning on
         if: always()
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/differential.py --corpus --all-warnings --json "$RUNNER_TEMP/warnings.json" \
+          python3 scripts/differential.py --corpus --all-warnings --list-missed --json "$RUNNER_TEMP/warnings.json" \
             | tee "$RUNNER_TEMP/warnings.txt"
       - name: Compare with Godot on mutated scripts
         if: always()
         working-directory: gdanalyzer
         run: |
           set -o pipefail
-          python3 scripts/mutate.py --corpus --rounds 3 --json "$RUNNER_TEMP/mutations.json" \
+          python3 scripts/mutate.py --corpus --rounds 3 --list --json "$RUNNER_TEMP/mutations.json" \
             | tee "$RUNNER_TEMP/mutate.txt"
       - name: Summary
         if: always()
