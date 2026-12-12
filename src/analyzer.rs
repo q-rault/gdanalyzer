@@ -699,7 +699,7 @@ impl<'a> Analyzer<'a> {
             return;
         }
         self.resolve_class(head);
-        if self.version >= GodotVersion::V4_8 && self.p.errors.is_empty() {
+        if self.rules().linter_pass && self.p.errors.is_empty() {
             self.lint();
         }
     }
@@ -777,8 +777,13 @@ impl<'a> Analyzer<'a> {
     /// Godot 4.8 counts the uses of locals while analyzing (in
     /// `reduce_identifier`), not while parsing: `obj.name` is not a use of
     /// a local `name`, and the warnings come at the end of the block.
+    /// What this Godot version does differently: see [`crate::rules`].
+    fn rules(&self) -> crate::rules::Rules {
+        self.version.rules()
+    }
+
     fn counts_usages(&self) -> bool {
-        self.version >= GodotVersion::V4_8
+        self.rules().counts_usages_in_analyzer
     }
 
     /// Clears the uses the lowering counted, as Godot 4.7's parser did.
@@ -843,8 +848,9 @@ impl<'a> Analyzer<'a> {
     }
 
     fn warn(&mut self, origin: NodeId, code: &'static str, symbols: Vec<String>) {
-        // New in Godot 4.7.
-        if code == "CONFUSABLE_TEMPORARY_MODIFICATION" && self.version < GodotVersion::V4_7 {
+        if code == "CONFUSABLE_TEMPORARY_MODIFICATION"
+            && !self.rules().confusable_temporary_modification
+        {
             return;
         }
         self.p.push_warning(origin, code, symbols);
@@ -1171,7 +1177,7 @@ impl<'a> Analyzer<'a> {
                         id: class,
                     },
                     &name,
-                    self.version >= GodotVersion::V4_8,
+                    self.rules().extends_skips_own_class,
                 );
                 match found {
                     Lookup::Found(hit) => match hit.kind {
@@ -1269,7 +1275,7 @@ impl<'a> Analyzer<'a> {
 
     /// Godot 4.8: `extends` names the class itself (`class_type == p_class`).
     fn is_class_itself(&self, t: &DataType, class: NodeId) -> bool {
-        self.version >= GodotVersion::V4_8
+        self.rules().extends_skips_own_class
             && !t.unknown
             && t.kind == TypeKind::Class
             && t.class_type == Some(class)
@@ -1950,7 +1956,7 @@ impl<'a> Analyzer<'a> {
                         let mut t = self.dt(f);
                         t.is_meta_type = false;
                         Some(t)
-                    } else if self.version >= GodotVersion::V4_8 {
+                    } else if self.rules().untyped_getter_is_hard {
                         // 4.8 takes the type of an untyped getter as a hard
                         // type (`as_hard_type`): an inferred one is Variant.
                         None
@@ -2854,7 +2860,7 @@ impl<'a> Analyzer<'a> {
                 .then_some(None);
         };
         // Godot 4.6 folds the others at once (`reduce_binary_op`), or never.
-        if self.version < GodotVersion::V4_7
+        if self.rules().folds_null_object_operations
             || lv != Variant::NullObject && rv != Variant::NullObject
         {
             return None;
@@ -2941,7 +2947,7 @@ impl<'a> Analyzer<'a> {
                 // Godot 4.6 doesn't reduce an operation later: one on an
                 // array or dictionary literal, not constant until then, stays
                 // not constant.
-                if self.version < GodotVersion::V4_7
+                if !self.rules().reduces_container_operations_later
                     && operands.iter().any(|&o| {
                         matches!(
                             self.node(o).kind,
@@ -3214,7 +3220,7 @@ impl<'a> Analyzer<'a> {
             }
             "@export_enum" => {
                 // Godot 4.8 also takes a StringName.
-                let string_name = self.version >= GodotVersion::V4_8;
+                let string_name = self.rules().export_enum_takes_string_name;
                 let enum_type = match export_type.builtin_type {
                     _ if export_type.kind != TypeKind::Builtin => VariantType::Int,
                     VariantType::String => VariantType::String,
@@ -3436,7 +3442,7 @@ impl<'a> Analyzer<'a> {
                         if hit.datatype.unknown && k == MemberKind::Constant {
                             return DataType::unknown();
                         }
-                        let message = if self.version >= GodotVersion::V4_8 {
+                        let message = if self.rules().member_as_type_names_its_kind {
                             format!(
                                 "\"{name}\" is a {}, so it can't be used as a type.",
                                 crate::script::member_type_name(k)
@@ -3475,7 +3481,7 @@ impl<'a> Analyzer<'a> {
                             Lookup::Found(hit) => {
                                 // 4.8 also wants a constant: a variable
                                 // holding a script is not a type.
-                                let variable = self.version >= GodotVersion::V4_8
+                                let variable = self.rules().script_variable_is_not_a_type
                                     && hit.kind == HitKind::Member(MemberKind::Variable);
                                 if hit.datatype.unknown && !variable {
                                     return DataType::unknown();
@@ -4458,7 +4464,7 @@ impl<'a> Analyzer<'a> {
         // Before 4.8, Godot also warns here about an untyped rest parameter;
         // 4.8 warns only in `resolve_parameter`.
         if let Some(rest) = fd.rest_parameter
-            && self.version < GodotVersion::V4_8
+            && self.rules().warns_untyped_rest_with_function
             && self
                 .assignable(rest)
                 .is_some_and(|a| a.datatype_specifier.is_none())
@@ -5984,7 +5990,7 @@ impl<'a> Analyzer<'a> {
             self.warn(expr, "INTEGER_DIVISION", vec![]);
         }
         // An object is a shared value: Godot 4.7 and newer don't fold it here.
-        let folds_objects = self.version < GodotVersion::V4_7;
+        let folds_objects = self.rules().folds_null_object_operations;
         let shared = |v: &Variant| !folds_objects && *v == Variant::NullObject;
         if self.node(l).is_constant
             && self.node(r).is_constant
@@ -7215,7 +7221,7 @@ impl<'a> Analyzer<'a> {
                 format!("Value of type '{}' can't provide a length.", ty.name())
             }
             // Godot 4.8 (GH-120049).
-            "char" if self.version >= GodotVersion::V4_8 => {
+            "char" if self.rules().checks_char_code => {
                 let Variant::Int(code) = self.node(*arg).reduced_value else {
                     return true;
                 };
@@ -7468,7 +7474,7 @@ impl<'a> Analyzer<'a> {
         is_await: bool,
     ) {
         let frees_self = function_name == "free"
-            && self.version >= GodotVersion::V4_8
+            && self.rules().self_free_is_an_error
             && callee.is_some_and(|c| {
                 matches!(
                     self.node(c).kind,
@@ -7544,7 +7550,7 @@ impl<'a> Analyzer<'a> {
                     self.count_member_usage(&s);
                 }
                 // Godot 4.8 checks a constant color code (GH-89357).
-                if self.version >= GodotVersion::V4_8
+                if self.rules().checks_color_code
                     && t == VariantType::Color
                     && all_constant
                     && let Some(&first) = arguments.first()

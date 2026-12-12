@@ -53,6 +53,7 @@ pub mod inferred;
 pub mod lower;
 pub mod project;
 pub mod rename;
+pub mod rules;
 pub mod script;
 pub mod types;
 pub mod uses;
@@ -99,7 +100,7 @@ pub fn report_like_godot_tests(parser: &script::ParsedScript, parsed: bool) -> S
 /// runner reports `UNTYPED_DECLARATION` and `INFERRED_DECLARATION` in a
 /// script with a `# enable <CODE>` line.
 fn enabled_by(source: &str, version: engine::GodotVersion) -> Vec<&'static str> {
-    if version < engine::GodotVersion::V4_8 {
+    if !version.rules().tests_enable_warnings_by_comment {
         return vec![];
     }
     ["UNTYPED_DECLARATION", "INFERRED_DECLARATION"]

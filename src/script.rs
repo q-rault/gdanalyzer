@@ -263,19 +263,19 @@ impl ParsedScript {
     ///   older versions take it as a comment.
     /// - Before 4.8, a condition with no `:` did not name the token found.
     pub fn follow_godot(&mut self, version: crate::engine::GodotVersion) {
-        let latest = version >= crate::engine::GodotVersion::V4_8;
+        let rules = version.rules();
         self.pending_warnings.retain_mut(|w| {
             if w.code == PARSER_CONFUSABLE_IDENTIFIER {
                 w.code = "CONFUSABLE_IDENTIFIER";
-                return !latest;
+                return !rules.linter_pass;
             }
             if w.code != STANDALONE_STRING {
                 return true;
             }
             w.code = "STANDALONE_EXPRESSION";
-            latest
+            rules.warns_standalone_string
         });
-        if version < crate::engine::GodotVersion::V4_7 {
+        if rules.tokenizer_errors_at_previous_token {
             // Godot 4.6's parser puts the tokenizer's errors where the
             // previous token is (`push_error(current.literal)`).
             for e in &mut self.errors {
@@ -289,7 +289,7 @@ impl ParsedScript {
                 }
             }
         }
-        if !latest {
+        if !rules.missing_colon_names_token {
             for e in &mut self.errors {
                 if e.message.starts_with("Expected \":\" after \"")
                     && let Some((head, _)) = e.message.split_once(" condition, found \"")
